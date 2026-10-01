@@ -1,0 +1,43 @@
+name = "schedule-bot"
+compatibility_date = "2023-10-01"
+compatibility_flags = ["nodejs_compat"]
+main = "src/index.js"
+
+[vars]
+VK_GROUP_ID = "REPLACE_WITH_YOUR_GROUP_ID"
+ADMIN_ID = "REPLACE_WITH_YOUR_ADMIN_ID"
+CHECK_INTERVAL_MINUTES = "10"
+MAX_REQUESTS_PER_30SEC = "10"
+
+# KV namespaces для хранения данных (wrangler kv:namespace create <NAME>)
+[[kv_namespaces]]
+binding = "USER_STORAGE"
+id = "REPLACE_ME"
+
+[[kv_namespaces]]
+binding = "GROUP_STORAGE"
+id = "REPLACE_ME"
+
+[[kv_namespaces]]
+binding = "SCHEDULE_STORAGE"
+id = "REPLACE_ME"
+
+[[kv_namespaces]]
+binding = "METADATA_STORAGE"
+id = "REPLACE_ME"
+
+[[kv_namespaces]]
+binding = "PDF_CACHE"
+id = "REPLACE_ME"
+
+[[kv_namespaces]]
+binding = "RATE_LIMIT_STORAGE"
+id = "REPLACE_ME"
+
+[[kv_namespaces]]
+binding = "ADMIN_STORAGE"
+id = "REPLACE_ME"
+
+# Cron триггер для проверки обновлений каждые 10 минут
+[triggers]
+crons = ["*/10 * * * *"]

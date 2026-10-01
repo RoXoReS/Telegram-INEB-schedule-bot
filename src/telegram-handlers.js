@@ -1,0 +1,1042 @@
+import { parseEducationType, getWeekStart, getWeekEnd } from './utils.js';
+import { 
+    getScheduleType, 
+    extractDatesFromFileName, 
+    calculateDateOverlap
+} from './schedule-utils.js';
+
+export class TelegramHandlers {
+    constructor(env, userStorage, groupStorage, scheduleStorage, pdfConverter, rateLimiter, adminPanel = null) {
+        this.env = env;
+        this.userStorage = userStorage;
+        this.groupStorage = groupStorage;
+        this.scheduleStorage = scheduleStorage;
+        this.pdfConverter = pdfConverter;
+        this.rateLimiter = rateLimiter;
+        this.adminPanel = adminPanel;
+        this.botToken = env.BOT_TOKEN;
+    }
+
+    async ensureUserExists(userId, chatType = 'private') {
+        try {
+            if (chatType === 'private') {
+                let entity = await this.userStorage.getUser(userId);
+                if (!entity) {
+                    entity = {
+                        user_id: userId,
+                        education_type: 'СПО',
+                        auto_updates: true,
+                        file_type: 'pdf',
+                        created_at: new Date().toISOString(),
+                        updated_at: new Date().toISOString()
+                    };
+                    await this.userStorage.saveUser(userId, entity);
+                    console.log(`Created new user: ${userId}`);
+                }
+                return entity;
+            } else {
+                // Для групп не создаем пользователя
+                return null;
+            }
+        } catch (error) {
+            console.error('Error ensuring user exists:', error);
+            return null;
+        }
+    }
+
+    async ensureGroupExists(groupId) {
+        try {
+            let entity = await this.groupStorage.getGroup(groupId);
+            if (!entity) {
+                entity = {
+                    group_id: groupId,
+                    education_type: 'СПО',
+                    auto_updates: true,
+                    file_type: 'pdf',
+                    created_at: new Date().toISOString(),
+                    updated_at: new Date().toISOString()
+                };
+                await this.groupStorage.saveGroup(groupId, entity);
+                console.log(`Created new group: ${groupId}`);
+            }
+            return entity;
+        } catch (error) {
+            console.error('Error ensuring group exists:', error);
+            return null;
+        }
+    }
+
+    async handleStart(chatId, userId, userName, chatType) {
+        try {
+            if (chatType === 'private') {
+                await this.ensureUserExists(userId, chatType);
+                
+                const welcomeText = `👋 Привет, ${userName}!\n\n🤖 Я бот для получения расписаний из "ВК".\n\n📅 Я автоматически проверяю обновления и присылаю новые расписания.\n\n🎓 Выбери тип образования в настройках.`;
+
+                await this.sendMessage(chatId, welcomeText, this.createPrivateMainMenuKeyboard());
+            } else {
+                // В группах сразу показываем настройки
+                await this.showGroupSetup(chatId, userId);
+            }
+            
+        } catch (error) {
+            console.error('Error handling start:', error);
+            await this.sendMessage(chatId, '❌ Произошла ошибка. Попробуйте позже.');
+        }
+    }
+
+    async handleHelp(chatId, chatType) {
+        const helpText = `
+<b>📖 Помощь по боту</b>
+
+<b>Основные команды:</b>
+• <b>Текущая неделя</b> - расписание на текущую неделю
+• <b>Следующая неделя</b> - расписание на следующую неделю
+• <b>Настройки</b> - настройки бота${chatType !== 'private' ? '\n• <b>/setup</b> - настройка бота для группы' : ''}
+
+<b>Настройки:</b>
+• <b>Тип образования</b> - СПО или ВО
+• <b>Автообновления</b> - автоматическая отправка новых расписаний
+
+<b>Автоматизация:</b>
+Расписания автоматически подгружаются с "ВК" каждые 10 минут.
+
+        `.trim();
+
+        if (chatType === 'private') {
+            await this.sendMessage(chatId, helpText, this.createPrivateMainMenuKeyboard());
+        } else {
+            await this.sendMessage(chatId, helpText);
+        }
+    }
+
+    async handleSettings(chatId, userId, chatType) {
+        try {
+            if (chatType === 'private') {
+                const entity = await this.ensureUserExists(userId, chatType);
+                if (!entity) {
+                    await this.sendMessage(chatId, '❌ Ошибка загрузки настроек.');
+                    return;
+                }
+
+                const settingsText = `
+<b>⚙️ Настройки</b>
+
+<b>Текущие настройки:</b>
+• 🎓 Тип образования: <b>${entity.education_type || 'Не установлен'}</b>
+• 🔄 Автообновления: <b>${entity.auto_updates ? 'Включены' : 'Выключены'}</b>
+
+<i>Используйте кнопки ниже для изменения настроек.</i>
+                `.trim();
+
+                const keyboard = {
+                    keyboard: [
+                        ["🎓 Сменить тип образования", "🔄 Автообновления"],
+                        ["📅 Текущая неделя", "📅 Следующая неделя"],
+                        ["🏠 Главное меню"]
+                    ],
+                    resize_keyboard: true
+                };
+                await this.sendMessage(chatId, settingsText, keyboard);
+            } else {
+                // В группах показываем инлайн настройки
+                await this.showGroupSetup(chatId, userId);
+            }
+            
+        } catch (error) {
+            console.error('Error handling settings:', error);
+            await this.sendMessage(chatId, '❌ Ошибка загрузки настроек.');
+        }
+    }
+
+    async showGroupSetup(chatId, userId, messageId = null) {
+        try {
+            if (!await this.isGroupAdmin(chatId, userId)) {
+                await this.sendMessage(chatId, '❌ Только администраторы группы могут настраивать бота.');
+                return;
+            }
+
+            const entity = await this.ensureGroupExists(chatId);
+            if (!entity) {
+                await this.sendMessage(chatId, '❌ Ошибка загрузки настроек.');
+                return;
+            }
+
+            const setupText = `
+<b>⚙️ Настройка бота для группы</b>
+
+<b>Текущие настройки:</b>
+• 🎓 Тип образования: <b>${entity.education_type || 'Не установлен'}</b>
+• 🔄 Автообновления: <b>${entity.auto_updates ? 'Включены' : 'Выключены'}</b>
+
+Выберите настройку для изменения:
+            `.trim();
+
+            const keyboard = {
+                inline_keyboard: [
+                    [
+                        { 
+                            text: `🎓 Тип образования: ${entity.education_type}`, 
+                            callback_data: 'group_change_education' 
+                        }
+                    ],
+                    [
+                        { 
+                            text: `🔄 Автообновления: ${entity.auto_updates ? 'ВКЛ' : 'ВЫКЛ'}`, 
+                            callback_data: 'group_toggle_auto_updates' 
+                        }
+                    ],
+                    [
+                        { text: '✅ Завершить настройку', callback_data: 'group_finish_setup' }
+                    ]
+                ]
+            };
+
+            if (messageId) {
+                await this.editMessageText(chatId, messageId, setupText, keyboard);
+            } else {
+                await this.sendMessage(chatId, setupText, keyboard);
+            }
+            
+        } catch (error) {
+            console.error('Error showing group setup:', error);
+            await this.sendMessage(chatId, '❌ Ошибка настройки группы.');
+        }
+    }
+
+    async handleGroupSetup(chatId, userId, chatType) {
+        try {
+            if (chatType === 'private') {
+                await this.sendMessage(chatId, '❌ Эта команда доступна только в групповых чатах.');
+                return;
+            }
+            await this.showGroupSetup(chatId, userId);
+            
+        } catch (error) {
+            console.error('Error handling group setup:', error);
+            await this.sendMessage(chatId, '❌ Ошибка настройки группы.');
+        }
+    }
+
+    async handleTextMessage(chatId, userId, text, chatType) {
+        try {
+            const lowerText = text.toLowerCase();
+
+            // Обработка команд для групповых чатов
+            if (chatType !== 'private') {
+                if (lowerText.includes('расписание')) {
+                    await this.handleGroupScheduleRequest(chatId, userId, lowerText);
+                    return;
+                } else if (lowerText.includes('настройк') || lowerText === '/setup' || lowerText === '/start') {
+                    await this.showGroupSetup(chatId, userId);
+                    return;
+                } else if (lowerText.includes('помощь') || lowerText === '/help') {
+                    await this.handleHelp(chatId, chatType);
+                    return;
+                }
+            }
+
+            // Обработка команд для приватных чатов (с keyboard кнопками)
+            if (chatType === 'private') {
+                const entity = await this.ensureUserExists(userId, chatType);
+                if (!entity) {
+                    await this.sendMessage(chatId, '❌ Ошибка обработки сообщения.');
+                    return;
+                }
+
+                if (text === '/start') {
+                    await this.handleStart(chatId, userId, 'Пользователь', chatType);
+                } else if (text.includes('/help') || lowerText.includes('помощь')) {
+                    await this.handleHelp(chatId, chatType);
+                } else if (text.includes('/settings') || lowerText.includes('настройк')) {
+                    await this.handleSettings(chatId, userId, chatType);
+                } else if (text === '📅 Текущая неделя') {
+                    await this.sendCurrentWeekSchedule(chatId, entity, chatType);
+                } else if (text === '📅 Следующая неделя') {
+                    await this.sendNextWeekSchedule(chatId, entity, chatType);
+                } else if (text === '⚙️ Настройки') {
+                    await this.handleSettings(chatId, userId, chatType);
+                } else if (text === '🎓 Сменить тип образования') {
+                    await this.changeEducationType(chatId, userId, entity);
+                } else if (text === '🔄 Автообновления') {
+                    await this.toggleAutoUpdates(chatId, userId, entity);
+                } else if (text === 'ℹ️ Помощь') {
+                    await this.handleHelp(chatId, chatType);
+                } else if (text === '🏠 Главное меню') {
+                    await this.showMainMenu(chatId);
+                } else {
+                    await this.showMainMenu(chatId, '🤔 Не понимаю команду. Используйте кнопки меню:');
+                }
+            } else {
+                // В группах на неизвестные команды показываем справку
+                if (text.startsWith('/')) {
+                    await this.sendMessage(chatId, 
+                        '🤖 Доступные команды в группе:\n\n' +
+                        '• "расписание" - расписание на текущую неделю\n' +
+                        '• "расписание некст" - расписание на следующую неделю\n' +
+                        '• "/setup" - настройки бота\n' +
+                        '• "/help" - помощь'
+                    );
+                }
+            }
+            
+        } catch (error) {
+            console.error('Error handling text message:', error);
+            await this.sendMessage(chatId, '❌ Произошла ошибка. Попробуйте позже.');
+        }
+    }
+
+    async handleGroupScheduleRequest(chatId, userId, text) {
+        try {
+            const groupSettings = await this.groupStorage.getGroup(chatId);
+            
+            // Если группа не настроена, предлагаем настройку
+            if (!groupSettings) {
+                await this.sendMessage(chatId, 
+                    '🤖 <b>Бот не настроен для этой группы</b>\n\n' +
+                    'Для использования бота необходимо сначала его настроить. ' +
+                    'Настройка доступна только администраторам группы.\n\n' +
+                    'Нажмите кнопку ниже чтобы начать настройку:',
+                    {
+                        inline_keyboard: [
+                            [{ text: '⚙️ Настроить бота', callback_data: 'group_initial_setup' }]
+                        ]
+                    }
+                );
+                return;
+            }
+
+            const weekOffset = text.includes('некст') || text.includes('след') || text.includes('next') ? 1 : 0;
+            await this.sendGroupSchedule(chatId, groupSettings, weekOffset);
+            
+        } catch (error) {
+            console.error('Error handling group schedule request:', error);
+            await this.sendMessage(chatId, '❌ Ошибка при получении расписания.');
+        }
+    }
+
+    async showMainMenu(chatId, text = '🏠 Главное меню:') {
+        const keyboard = {
+            keyboard: [
+                ["📅 Текущая неделя", "📅 Следующая неделя"],
+                ["⚙️ Настройки", "ℹ️ Помощь"]
+            ],
+            resize_keyboard: true
+        };
+
+        await this.sendMessage(chatId, text, keyboard);
+    }
+
+
+    async sendCurrentWeekSchedule(chatId, entity, chatType) {
+        try {
+            await this.sendMessage(chatId, '📅 Ищу расписание на текущую неделю...');
+            
+            const schedules = await this.scheduleStorage.getAllSchedules();
+            const educationType = entity.education_type || 'СПО';
+            
+            const currentSchedule = this.findScheduleForCurrentWeek(schedules, educationType);
+            
+            if (currentSchedule) {
+                const periodInfo = this.getSchedulePeriodInfo(currentSchedule.fileName);
+                const caption = `<b>${periodInfo}</b>\n🎓 <b>Тип образования:</b> ${educationType}\n📋 ${currentSchedule.fileName}`;
+                await this.sendScheduleAsPDF(chatId, currentSchedule.fileName, caption);
+            } else {
+                await this.sendMessage(chatId, `❌ Не найдено расписание на текущую неделю для ${educationType}.`);
+            }
+            
+        } catch (error) {
+            console.error('Error sending current week schedule:', error);
+            await this.sendMessage(chatId, '❌ Ошибка при получении расписания.');
+        }
+    }
+
+    async sendNextWeekSchedule(chatId, entity, chatType) {
+        try {
+            await this.sendMessage(chatId, '📅 Ищу расписание на следующую неделю...');
+            
+            const schedules = await this.scheduleStorage.getAllSchedules();
+            const educationType = entity.education_type || 'СПО';
+            
+            const nextSchedule = this.findScheduleForNextWeek(schedules, educationType);
+            
+            if (nextSchedule) {
+                const periodInfo = this.getSchedulePeriodInfo(nextSchedule.fileName);
+                const caption = `<b>${periodInfo}</b>\n🎓 <b>Тип образования:</b> ${educationType}\n📋 ${nextSchedule.fileName}`;
+                await this.sendScheduleAsPDF(chatId, nextSchedule.fileName, caption);
+            } else {
+                await this.sendMessage(chatId, `❌ Не найдено расписание на следующую неделю для ${educationType}.`);
+            }
+            
+        } catch (error) {
+            console.error('Error sending next week schedule:', error);
+            await this.sendMessage(chatId, '❌ Ошибка при получении расписания.');
+        }
+    }
+
+    async sendGroupSchedule(chatId, groupSettings, weekOffset) {
+        try {
+            await this.sendMessage(chatId, '📅 Ищу расписание...');
+            
+            const schedules = await this.scheduleStorage.getAllSchedules();
+            const educationType = groupSettings.education_type || 'СПО';
+            
+            const schedule = weekOffset === 0 
+                ? this.findScheduleForCurrentWeek(schedules, educationType)
+                : this.findScheduleForNextWeek(schedules, educationType);
+            
+            if (schedule) {
+                const periodInfo = this.getSchedulePeriodInfo(schedule.fileName);
+                const weekText = weekOffset === 0 ? 'текущую' : 'следующую';
+                const caption = `<b>${periodInfo}</b>\n📅 Неделя: ${weekText}\n📋 ${schedule.fileName}\n\n<i>Подгрузка расписания автоматизирована и проверяет актуальность каждые 10 минут!</i>`;
+                await this.sendScheduleAsPDF(chatId, schedule.fileName, caption);
+            } else {
+                const weekText = weekOffset === 0 ? 'текущую' : 'следующую';
+                await this.sendMessage(chatId, `❌ Не найдено расписание на ${weekText} неделю для ${educationType}.`);
+            }
+            
+        } catch (error) {
+            console.error('Error sending group schedule:', error);
+            await this.sendMessage(chatId, '❌ Ошибка при получении расписания.');
+        }
+    }
+
+    async sendScheduleAsPDF(chatId, scheduleFileName, caption = '') {
+        try {
+            const adminPanel = this.adminPanel;
+            let usePDF = true;
+            
+            // Проверяем, включен ли API конвертации
+            if (adminPanel) {
+                const apiEnabled = await adminPanel.isPDFApiEnabled();
+                if (!apiEnabled) {
+                    console.log(`📤 API отключен, отправляю Excel: ${scheduleFileName}`);
+                    usePDF = false;
+                }
+            }
+            
+            if (usePDF) {
+                console.log(`📤 Sending schedule as PDF: ${scheduleFileName}`);
+                
+                // Сначала проверяем кэш PDF
+                let pdfBuffer = await this.scheduleStorage.pdfCache.getPDF(scheduleFileName);
+                let fromCache = true;
+                
+                // Если нет в кэше, пытаемся конвертировать
+                if (!pdfBuffer) {
+                    console.log(`🔄 PDF не найден в кэше, конвертирую: ${scheduleFileName}`);
+                    const scheduleData = await this.scheduleStorage.getSchedule(scheduleFileName);
+                    if (scheduleData && scheduleData.file && this.pdfConverter) {
+                        pdfBuffer = await this.pdfConverter.convertExcelToPDF(scheduleData.file, scheduleFileName);
+                        fromCache = false;
+                    }
+                }
+                
+                if (pdfBuffer && pdfBuffer.byteLength > 100) {
+                    // Проверяем размер PDF файла
+                    const minSize = 5 * 1024; // 5 KB
+                    
+                    if (pdfBuffer.byteLength < minSize) {
+                        console.log(`⚠️ PDF слишком маленький (${pdfBuffer.byteLength} байт < ${minSize} байт), вероятно API закончился`);
+                        
+                        // Удаляем плохой PDF из кэша если он оттуда
+                        if (fromCache) {
+                            await this.scheduleStorage.pdfCache.deletePDF(scheduleFileName);
+                        }
+                        
+                        // Отправляем уведомление админу
+                        if (this.env.ADMIN_ID) {
+                            await this.sendMessage(
+                                this.env.ADMIN_ID, 
+                                `⚠️ <b>ВНИМАНИЕ: PDF слишком маленький!</b>\n\n` +
+                                `Файл: ${scheduleFileName}\n` +
+                                `Размер PDF: ${pdfBuffer.byteLength} байт (меньше 5KB)\n` +
+                                `Бот переключен на отправку Excel файлов.\n\n` +
+                                `Для возобновления конвертации введите /admin api_continue`
+                            );
+                        }
+                        
+                        // Отключаем API конвертации
+                        if (adminPanel) {
+                            await adminPanel.setPDFApiEnabled(false);
+                        }
+                        
+                        // Переключаемся на отправку Excel
+                        usePDF = false;
+                    } else {
+                        // PDF нормального размера
+                        const pdfFileName = scheduleFileName.replace('.xlsx', '.pdf').replace('.xls', '.pdf');
+                        console.log(`✅ PDF ready, size: ${pdfBuffer.byteLength} bytes, filename: ${pdfFileName}`);
+                        
+                        // Сохраняем в кэш если это новая конвертация
+                        if (!fromCache) {
+                            await this.scheduleStorage.pdfCache.savePDF(scheduleFileName, pdfBuffer);
+                        }
+                        
+                        const success = await this.sendDocument(chatId, pdfBuffer, pdfFileName, caption);
+                        if (success) {
+                            console.log(`📨 PDF sent successfully: ${scheduleFileName}`);
+                            return true;
+                        } else {
+                            // Если отправка не удалась, переключаемся на Excel
+                            usePDF = false;
+                        }
+                    }
+                } else {
+                    // Если PDF не получен, переключаемся на Excel
+                    console.log(`🔄 Falling back to Excel for: ${scheduleFileName}`);
+                    usePDF = false;
+                }
+            }
+            
+            // Отправляем Excel файл
+            if (!usePDF) {
+                const scheduleData = await this.scheduleStorage.getSchedule(scheduleFileName);
+                if (scheduleData && scheduleData.file) {
+                    await this.sendDocument(chatId, scheduleData.file, scheduleFileName, 
+                        caption + '\n\n⚠️ <i>Используется оригинальный Excel файл (PDF конвертация временно недоступна)</i>');
+                    return true;
+                }
+            }
+            
+            await this.sendMessage(chatId, '❌ Не удалось получить расписание. Попробуйте позже.');
+            return false;
+            
+        } catch (error) {
+            console.error('💥 Error sending schedule as PDF:', error);
+            
+            try {
+                const scheduleData = await this.scheduleStorage.getSchedule(scheduleFileName);
+                if (scheduleData && scheduleData.file) {
+                    await this.sendDocument(chatId, scheduleData.file, scheduleFileName, 
+                        caption + '\n\n⚠️ <i>Используется оригинальный Excel файл (ошибка конвертации)</i>');
+                    return true;
+                }
+            } catch (fallbackError) {
+                console.error('💥 Fallback also failed:', fallbackError);
+            }
+            
+            await this.sendMessage(chatId, '❌ Ошибка при отправке расписания.');
+            return false;
+        }
+    }
+
+    async changeEducationType(chatId, userId, entity) {
+        try {
+            // Меняем тип образования
+            const newEducationType = entity.education_type === 'СПО' ? 'ВО' : 'СПО';
+            entity.education_type = newEducationType;
+            entity.updated_at = new Date().toISOString();
+            
+            await this.userStorage.saveUser(userId, entity);
+            
+            await this.sendMessage(chatId, 
+                `✅ Тип образования изменен на: ${newEducationType}`,
+                this.createPrivateMainMenuKeyboard()
+            );
+            
+        } catch (error) {
+            console.error('Error changing education type:', error);
+            await this.sendMessage(chatId, '❌ Ошибка при изменении типа образования.');
+        }
+    }
+
+    async toggleAutoUpdates(chatId, userId, entity) {
+        try {
+            // Меняем статус автообновлений
+            entity.auto_updates = !entity.auto_updates;
+            entity.updated_at = new Date().toISOString();
+            
+            await this.userStorage.saveUser(userId, entity);
+            
+            const statusText = entity.auto_updates ? 'включены' : 'выключены';
+            await this.sendMessage(chatId, 
+                `🔄 Автообновления ${statusText}`,
+                this.createPrivateMainMenuKeyboard()
+            );
+            
+        } catch (error) {
+            console.error('Error toggling auto updates:', error);
+            await this.sendMessage(chatId, '❌ Ошибка при изменении настроек автообновлений.');
+        }
+    }
+
+    async handleCallbackQuery(chatId, messageId, data, userId, chatType = 'private') {
+        try {
+            console.log(`Handling callback: ${data} for chat ${chatId}, user ${userId}`);
+            
+            if (data === 'current_week') {
+                if (chatType === 'private') {
+                    const entity = await this.ensureUserExists(userId, chatType);
+                    if (entity) {
+                        await this.editMessageText(chatId, messageId, '📅 Ищу расписание на текущую неделю...');
+                        await this.sendCurrentWeekSchedule(chatId, entity, chatType);
+                    }
+                }
+                
+            } else if (data === 'next_week') {
+                if (chatType === 'private') {
+                    const entity = await this.ensureUserExists(userId, chatType);
+                    if (entity) {
+                        await this.editMessageText(chatId, messageId, '📅 Ищу расписание на следующую неделю...');
+                        await this.sendNextWeekSchedule(chatId, entity, chatType);
+                    }
+                }
+                
+            } else if (data === 'settings') {
+                await this.editMessageText(chatId, messageId, '⚙️ Загружаю настройки...');
+                await this.handleSettings(chatId, userId, chatType);
+                
+            } else if (data === 'help') {
+                await this.editMessageText(chatId, messageId, 'ℹ️ Загружаю помощь...');
+                await this.handleHelp(chatId, chatType);
+                
+            } else if (data === 'main_menu') {
+                await this.editMessageText(chatId, messageId, '🏠 Возвращаюсь в главное меню...');
+                if (chatType === 'private') {
+                    await this.showMainMenu(chatId);
+                }
+                
+            } else if (data === 'change_education') {
+                await this.showEducationTypeSelection(chatId, userId, chatType);
+                
+            } else if (data === 'toggle_auto_updates') {
+                await this.toggleAutoUpdatesCallback(chatId, userId, chatType);
+                await this.handleSettings(chatId, userId, chatType);
+                
+            } else if (data.startsWith('education_type_')) {
+                const parts = data.split('_');
+                const educationType = parts[2];
+                const targetChatType = parts[3] || 'private';
+                
+                if (targetChatType === 'private') {
+                    const entity = await this.userStorage.getUser(userId);
+                    if (entity) {
+                        entity.education_type = educationType;
+                        entity.updated_at = new Date().toISOString();
+                        await this.userStorage.saveUser(userId, entity);
+                        await this.editMessageText(chatId, messageId, `✅ Тип образования изменен на: ${educationType}`);
+                        await this.handleSettings(chatId, userId, targetChatType);
+                    }
+                }
+                
+            } else if (data === 'group_initial_setup') {
+                await this.showGroupSetup(chatId, userId);
+                
+            } else if (data === 'group_change_education') {
+                await this.showGroupEducationSelection(chatId, messageId, userId);
+                
+            } else if (data.startsWith('group_education_')) {
+                const parts = data.split('_');
+                const educationType = parts[2];
+                
+                const entity = await this.groupStorage.getGroup(chatId);
+                if (entity) {
+                    entity.education_type = educationType;
+                    entity.updated_at = new Date().toISOString();
+                    await this.groupStorage.saveGroup(chatId, entity);
+                    
+                    await this.showGroupSetup(chatId, userId, messageId);
+                }
+                
+            } else if (data === 'group_toggle_auto_updates') {
+                const entity = await this.groupStorage.getGroup(chatId);
+                if (entity) {
+                    entity.auto_updates = !entity.auto_updates;
+                    entity.updated_at = new Date().toISOString();
+                    await this.groupStorage.saveGroup(chatId, entity);
+                    
+                    await this.showGroupSetup(chatId, userId, messageId);
+                }
+                
+            } else if (data === 'group_finish_setup') {
+                const entity = await this.groupStorage.getGroup(chatId);
+                if (entity) {
+                    await this.editMessageText(chatId, messageId, 
+                        '✅ <b>Настройка группы завершена!</b>\n\n' +
+                        'Теперь вы можете использовать команды:\n' +
+                        '• "расписание" - расписание на текущую неделю\n' +
+                        '• "расписание некст" - расписание на следующую неделю\n\n' +
+                        '• "/setup" - перенастройка бота.'
+                    );
+                }
+                
+            } else {
+                await this.editMessageText(chatId, messageId, '❌ Неизвестная команда.');
+            }
+            
+        } catch (error) {
+            console.error('Error handling callback query:', error);
+            await this.editMessageText(chatId, messageId, '❌ Произошла ошибка.');
+        }
+    }
+
+    async showGroupEducationSelection(chatId, messageId, userId) {
+        const entity = await this.groupStorage.getGroup(chatId);
+        const currentEducation = entity?.education_type || 'СПО';
+        
+        const keyboard = {
+            inline_keyboard: [
+                [
+                    { 
+                        text: `🎓 СПО ${currentEducation === 'СПО' ? '✅' : ''}`, 
+                        callback_data: 'group_education_СПО' 
+                    },
+                    { 
+                        text: `🎓 ВО ${currentEducation === 'ВО' ? '✅' : ''}`, 
+                        callback_data: 'group_education_ВО' 
+                    }
+                ],
+                [
+                    { text: '⬅️ Назад', callback_data: 'group_setup_back' }
+                ]
+            ]
+        };
+
+        await this.editMessageText(chatId, messageId, '🎓 Выберите тип образования для группы:', keyboard);
+    }
+
+    async toggleAutoUpdatesCallback(chatId, userId, chatType) {
+        try {
+            if (chatType === 'private') {
+                const entity = await this.userStorage.getUser(userId);
+                if (entity) {
+                    entity.auto_updates = !entity.auto_updates;
+                    await this.userStorage.saveUser(userId, entity);
+                }
+            }
+
+            if (entity) {
+                console.log(`Auto updates ${entity.auto_updates ? 'enabled' : 'disabled'} for ${chatType} ${chatId}`);
+            }
+            
+        } catch (error) {
+            console.error('Error toggling auto updates:', error);
+            throw error;
+        }
+    }
+
+    async showEducationTypeSelection(chatId, userId, chatType = 'private') {
+        const entity = await this.userStorage.getUser(userId);
+        const currentEducation = entity?.education_type || 'СПО';
+        
+        const keyboard = {
+            inline_keyboard: [
+                [
+                    { 
+                        text: `🎓 СПО (Среднее профессиональное) ${currentEducation === 'СПО' ? '✅' : ''}`, 
+                        callback_data: `education_type_СПО_${chatType}` 
+                    }
+                ],
+                [
+                    { 
+                        text: `🎓 ВО (Высшее образование) ${currentEducation === 'ВО' ? '✅' : ''}`, 
+                        callback_data: `education_type_ВО_${chatType}` 
+                    }
+                ],
+                [
+                    { text: '❌ Отмена', callback_data: 'settings' }
+                ]
+            ]
+        };
+
+        await this.sendMessage(chatId, '🎓 Выберите тип образования:', keyboard);
+    }
+
+    async isGroupAdmin(chatId, userId) {
+        try {
+            const chatMember = await this.getChatMember(chatId, userId);
+            return chatMember && ['creator', 'administrator'].includes(chatMember.status);
+        } catch (error) {
+            console.error('Error checking group admin:', error);
+            return false;
+        }
+    }
+
+    getScheduleType(fileName) {
+        return getScheduleType(fileName);
+    }
+
+    getSchedulePeriodInfo(fileName) {
+        const dates = extractDatesFromFileName(fileName);
+        if (dates) {
+            const { startDate, endDate } = dates;
+            
+            // Корректируем время для московского часового пояса (+3 часа)
+            const moscowOffset = 3 * 60 * 60 * 1000; // 3 часа в миллисекундах
+            const startDateMoscow = new Date(startDate.getTime() + moscowOffset);
+            const endDateMoscow = new Date(endDate.getTime() + moscowOffset);
+            
+            const startStr = startDateMoscow.toLocaleDateString('ru-RU');
+            const endStr = endDateMoscow.toLocaleDateString('ru-RU');
+            return `Период: с ${startStr} по ${endStr}`;
+        }
+        
+        const fileNameLower = fileName.toLowerCase();
+        if (fileNameLower.includes('текущ')) return '📅 Текущая неделя';
+        if (fileNameLower.includes('следующ')) return '📅 Следующая неделя';
+        
+        return '📅 Актуальное расписание';
+    }
+
+    extractDatesFromFileName(fileName) {
+        return extractDatesFromFileName(fileName);
+    }
+
+    calculateDateOverlap(dates, rangeStart, rangeEnd) {
+        return calculateDateOverlap(dates, rangeStart, rangeEnd);
+    }
+
+    getWeekStart(date, weekOffset = 0) {
+        return getWeekStart(date, weekOffset);
+    }
+
+    getWeekEnd(date, weekOffset = 0) {
+        return getWeekEnd(date, weekOffset);
+    }
+
+    parseEducationType(fileName) {
+        return parseEducationType(fileName);
+    }
+
+    findScheduleForCurrentWeek(schedules, educationType) {
+        const now = new Date();
+        const moscowOffset = 3 * 60 * 60 * 1000; // +3 часа для Москвы
+        const moscowTime = new Date(now.getTime() + moscowOffset);
+        const currentWeekStart = this.getWeekStart(moscowTime);
+        const currentWeekEnd = this.getWeekEnd(moscowTime);
+        
+        console.log(`Looking for current week: ${currentWeekStart.toISOString()} to ${currentWeekEnd.toISOString()}`);
+        
+        const matchingSchedules = schedules.filter(schedule => {
+            const scheduleEducationType = this.parseEducationType(schedule.fileName);
+            if (scheduleEducationType !== educationType) {
+                return false;
+            }
+            
+            const dates = this.extractDatesFromFileName(schedule.fileName);
+            if (!dates) return false;
+            
+            const { startDate, endDate } = dates;
+            const overlaps = startDate <= currentWeekEnd && endDate >= currentWeekStart;
+            
+            if (overlaps) {
+                console.log(`Found matching schedule: ${schedule.fileName}, dates: ${startDate.toISOString()} - ${endDate.toISOString()}`);
+            }
+            
+            return overlaps;
+        });
+        
+        if (matchingSchedules.length > 0) {
+            return matchingSchedules.sort((a, b) => {
+                const datesA = this.extractDatesFromFileName(a.fileName);
+                const datesB = this.extractDatesFromFileName(b.fileName);
+                const overlapA = this.calculateDateOverlap(datesA, currentWeekStart, currentWeekEnd);
+                const overlapB = this.calculateDateOverlap(datesB, currentWeekStart, currentWeekEnd);
+                return overlapB - overlapA;
+            })[0];
+        }
+        
+        return null;
+    }
+
+    findScheduleForNextWeek(schedules, educationType) {
+        const now = new Date();
+        const moscowOffset = 3 * 60 * 60 * 1000; // +3 часа для Москвы
+        const moscowTime = new Date(now.getTime() + moscowOffset);
+        const nextWeekStart = this.getWeekStart(moscowTime, 1);
+        const nextWeekEnd = this.getWeekEnd(moscowTime, 1);
+        
+        console.log(`Looking for next week: ${nextWeekStart.toISOString()} to ${nextWeekEnd.toISOString()}`);
+        
+        const matchingSchedules = schedules.filter(schedule => {
+            const scheduleEducationType = this.parseEducationType(schedule.fileName);
+            if (scheduleEducationType !== educationType) {
+                return false;
+            }
+            
+            const dates = this.extractDatesFromFileName(schedule.fileName);
+            if (!dates) return false;
+            
+            const { startDate, endDate } = dates;
+            const overlaps = startDate <= nextWeekEnd && endDate >= nextWeekStart;
+            
+            if (overlaps) {
+                console.log(`Found matching schedule: ${schedule.fileName}, dates: ${startDate.toISOString()} - ${endDate.toISOString()}`);
+            }
+            
+            return overlaps;
+        });
+        
+        if (matchingSchedules.length > 0) {
+            return matchingSchedules.sort((a, b) => {
+                const datesA = this.extractDatesFromFileName(a.fileName);
+                const datesB = this.extractDatesFromFileName(b.fileName);
+                const overlapA = this.calculateDateOverlap(datesA, nextWeekStart, nextWeekEnd);
+                const overlapB = this.calculateDateOverlap(datesB, nextWeekStart, nextWeekEnd);
+                return overlapB - overlapA;
+            })[0];
+        }
+        
+        return null;
+    }
+
+    createPrivateMainMenuKeyboard() {
+        return {
+            keyboard: [
+                ["📅 Текущая неделя", "📅 Следующая неделя"],
+                ["⚙️ Настройки", "ℹ️ Помощь"]
+            ],
+            resize_keyboard: true
+        };
+    }
+
+    async sendMessage(chatId, text, replyMarkup = null) {
+        const url = `https://api.telegram.org/bot${this.botToken}/sendMessage`;
+        
+        const body = {
+            chat_id: chatId,
+            text: text,
+            parse_mode: 'HTML'
+        };
+        
+        if (replyMarkup) {
+            body.reply_markup = replyMarkup;
+        }
+        
+        try {
+            const response = await fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body)
+            });
+            
+            if (!response.ok) {
+                console.error('Telegram API error:', await response.text());
+                return null;
+            }
+            
+            return await response.json();
+        } catch (error) {
+            console.error('Error sending message:', error);
+            return null;
+        }
+    }
+
+    async editMessageText(chatId, messageId, text, replyMarkup = null) {
+        const url = `https://api.telegram.org/bot${this.botToken}/editMessageText`;
+        
+        const body = {
+            chat_id: chatId,
+            message_id: messageId,
+            text: text,
+            parse_mode: 'HTML'
+        };
+        
+        if (replyMarkup) {
+            body.reply_markup = replyMarkup;
+        }
+        
+        try {
+            const response = await fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body)
+            });
+            
+            return await response.json();
+        } catch (error) {
+            console.error('Error editing message:', error);
+            return null;
+        }
+    }
+
+    async sendDocument(chatId, documentBuffer, fileName, caption = '') {
+        const url = `https://api.telegram.org/bot${this.botToken}/sendDocument`;
+        
+        try {
+            if (!documentBuffer || documentBuffer.byteLength === 0) {
+                throw new Error('Document buffer is empty');
+            }
+
+            const formData = new FormData();
+            formData.append('chat_id', chatId.toString());
+            formData.append('caption', caption);
+            formData.append('parse_mode', 'HTML');
+            
+            let mimeType = 'application/octet-stream';
+            if (fileName.toLowerCase().endsWith('.pdf')) {
+                mimeType = 'application/pdf';
+            } else if (fileName.toLowerCase().endsWith('.xlsx')) {
+                mimeType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+            } else if (fileName.toLowerCase().endsWith('.xls')) {
+                mimeType = 'application/vnd.ms-excel';
+            }
+            
+            console.log(`📎 Preparing document: ${fileName}, type: ${mimeType}, size: ${documentBuffer.byteLength} bytes`);
+            
+            const blob = new Blob([documentBuffer], { type: mimeType });
+            formData.append('document', blob, fileName);
+            
+            const response = await fetch(url, {
+                method: 'POST',
+                body: formData
+            });
+            
+            if (!response.ok) {
+                const errorText = await response.text();
+                console.error('❌ Telegram Document API error:', errorText);
+                
+                if (errorText.includes('file too large') || errorText.includes('413')) {
+                    await this.sendMessage(chatId, '❌ Файл слишком большой для отправки через Telegram.');
+                }
+                
+                return false;
+            }
+            
+            console.log('✅ Document sent successfully via Telegram');
+            return true;
+            
+        } catch (error) {
+            console.error('💥 Error sending document:', error);
+            
+            try {
+                await this.sendMessage(chatId, 
+                    `❌ Не удалось отправить файл ${fileName}. Ошибка: ${error.message}\n\n` +
+                    'Попробуйте запросить расписание позже.'
+                );
+            } catch (msgError) {
+                console.error('Even message sending failed:', msgError);
+            }
+            
+            return false;
+        }
+    }
+
+    async getChatMember(chatId, userId) {
+        const url = `https://api.telegram.org/bot${this.botToken}/getChatMember`;
+        
+        const body = {
+            chat_id: chatId,
+            user_id: userId
+        };
+        
+        try {
+            const response = await fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body)
+            });
+            
+            if (!response.ok) {
+                return null;
+            }
+            
+            const result = await response.json();
+            return result.result;
+        } catch (error) {
+            console.error('Error getting chat member:', error);
+            return null;
+        }
+    }
+}

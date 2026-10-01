@@ -1,0 +1,14 @@
+# Секреты Cloudflare
+wrangler-account.json
+.wrangler/
+.dev.vars
+.env
+.env.*
+
+# Реальный конфиг с ID (уйдёт в example)
+wrangler.toml
+
+# Зависимости и мусор
+node_modules/
+*.log
+.DS_Store
