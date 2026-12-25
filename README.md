@@ -251,7 +251,7 @@ Zamzar API → конвертация в PDF (или fallback на Excel)
 | `PDF_CACHE` | `pdf_<name>` | Кэш PDF (TTL 7 дней) |
 | `RATE_LIMIT_STORAGE` | `rate_limit_<id>` | (не используется) |
 | `ADMIN_STORAGE` | `blocked_list`, `pdf_api_enabled` | Состояние админ-панели |
-| `SCREENSHOT_CACHE` | `shot_v1_<hash>` | Кэш PNG/JPEG скриншотов расписания (TTL 14 дней, ключ включает версию расписания) |
+| `SCREENSHOT_CACHE` | `shot_v2_<hash>` | Кэш PNG/JPEG скриншотов расписания (TTL 14 дней, ключ включает версию расписания) |
 
 ## 🔒 Безопасность
 

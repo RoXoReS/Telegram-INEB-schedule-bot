@@ -359,7 +359,7 @@ export async function fetchScheduleScreenshots(env, options = {}) {
     }
 }
 
-const SCREENSHOT_CACHE_SCHEMA_VERSION = 1;
+const SCREENSHOT_CACHE_SCHEMA_VERSION = 2;
 const SCREENSHOT_CACHE_KEY_PREFIX = `shot_v${SCREENSHOT_CACHE_SCHEMA_VERSION}_`;
 const SCREENSHOT_CACHE_TTL_SECONDS = 14 * 24 * 60 * 60;
 const inFlightScreenshots = new Map();
