@@ -165,8 +165,21 @@ async function handleTelegramUpdate(request, env, ctx) {
             const text = update.message.text;
             
             if (await adminPanel.isAdmin(userId)) {
-                await adminPanel.handleAdminCommand(chatId, userId, text, ctx);
+                await adminPanel.handleAdminCommand(chatId, userId, text, ctx, update.message);
                 return new Response('OK', { status: 200 });
+            }
+        }
+
+        // Если админ в режиме ожидания объявления — принимаем любое сообщение (текст, фото, видео, документ и т.п.)
+        if (update.message && update.message.from) {
+            const userId = update.message.from.id;
+            const chatId = update.message.chat.id;
+
+            if (await adminPanel.isAdmin(userId)) {
+                const handledAnnouncement = await adminPanel.handleAnnouncementInput(update.message, ctx);
+                if (handledAnnouncement) {
+                    return new Response('OK', { status: 200 });
+                }
             }
         }
 
@@ -210,6 +223,7 @@ async function handleTelegramUpdate(request, env, ctx) {
             // Проверяем админские callback'и
             if (
                 data.startsWith('admin_broadcast_') ||
+                data.startsWith('admin_announce_') ||
                 data === 'admin_test_broadcast' ||
                 data === 'admin_broadcast_cancel'
             ) {
@@ -218,7 +232,11 @@ async function handleTelegramUpdate(request, env, ctx) {
                 const messageId = update.callback_query.message.message_id;
                 
                 if (await adminPanel.isAdmin(userId)) {
-                    await adminPanel.handleBroadcastCallback(chatId, messageId, data, userId, ctx);
+                    if (data.startsWith('admin_announce_')) {
+                        await adminPanel.handleAnnouncementCallback(chatId, messageId, data, userId, ctx);
+                    } else {
+                        await adminPanel.handleBroadcastCallback(chatId, messageId, data, userId, ctx);
+                    }
                     return new Response('OK', { status: 200 });
                 }
             }

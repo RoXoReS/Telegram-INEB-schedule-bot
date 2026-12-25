@@ -1,8 +1,68 @@
 import { broadcastNewSchedule } from './broadcast.js';
 import { UserStorage, GroupStorage, ScheduleStorage } from './storage.js';
 import { PDFConverter } from './pdf-converter.js';
+import { escapeHtml } from './utils.js';
 
-const TEST_NOTIFICATION_CHAT_IDS = [-5066835521, -5505299289, 1390260381];
+export const TEST_NOTIFICATION_CHAT_IDS = [-5066835521, -5505299289, 1390260381];
+
+const ANNOUNCEMENT_TOKEN_PREFIX = 'announcement_';
+const ANNOUNCEMENT_TTL_SECONDS = 60 * 60; // 1 час на подтверждение
+const ANNOUNCEMENT_WAIT_PREFIX = 'announce_wait_';
+const ANNOUNCEMENT_WAIT_TTL_SECONDS = 10 * 60; // 10 минут на отправку сообщения
+const ANNOUNCEMENT_BATCH_SIZE = 10;
+const ANNOUNCEMENT_BATCH_DELAY_MS = 1000;
+const ANNOUNCEMENT_MAX_LENGTH = 4096;
+const ANNOUNCEMENT_PREVIEW_MAX_LENGTH = 1500;
+const ANNOUNCEMENT_CALLBACK_PREFIX = 'admin_announce_';
+
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+function generateAnnouncementToken() {
+    try {
+        if (globalThis.crypto?.randomUUID) {
+            return globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 12);
+        }
+    } catch (error) {
+        // Используем fallback ниже
+    }
+    return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`.slice(0, 12);
+}
+
+function truncateAnnouncementPreview(text, maxLength = ANNOUNCEMENT_PREVIEW_MAX_LENGTH) {
+    if (text.length <= maxLength) return text;
+    return `${text.slice(0, maxLength)}…`;
+}
+
+function describeAnnouncementSource(message) {
+    if (!message) return 'Сообщение';
+    if (typeof message.text === 'string' && message.text.length > 0) return 'Текст';
+    if (message.photo) return 'Фото';
+    if (message.video) return 'Видео';
+    if (message.animation) return 'Анимация (GIF)';
+    if (message.document) {
+        return message.document.file_name
+            ? `Документ: ${message.document.file_name}`
+            : 'Документ';
+    }
+    if (message.audio) return 'Аудио';
+    if (message.voice) return 'Голосовое сообщение';
+    if (message.video_note) return 'Видеосообщение';
+    if (message.sticker) return 'Стикер';
+    if (message.location) return 'Геолокация';
+    if (message.venue) return 'Место';
+    if (message.contact) return 'Контакт';
+    if (message.poll) return 'Опрос';
+    if (message.dice) return 'Кубик';
+    if (typeof message.caption === 'string' && message.caption.length > 0) return 'Медиасообщение с подписью';
+    return 'Сообщение';
+}
+
+function getAnnouncementSnippet(message) {
+    if (!message) return '';
+    if (typeof message.text === 'string' && message.text.length > 0) return message.text;
+    if (typeof message.caption === 'string' && message.caption.length > 0) return message.caption;
+    return '';
+}
 
 export class AdminPanel {
     constructor(env, userStorage, groupStorage, scheduleStorage) {
@@ -74,15 +134,28 @@ export class AdminPanel {
         }
     }
 
-    async handleAdminCommand(chatId, userId, commandText, ctx = null) {
+    async handleAdminCommand(chatId, userId, commandText, ctx = null, message = null) {
         if (!await this.isAdmin(userId)) {
             await this.sendMessage(chatId, '❌ У вас нет прав администратора.');
             return;
         }
 
         const parts = commandText.split(' ');
-        const command = parts[1]?.toLowerCase();
+        const commandMatch = commandText.match(/^\/admin(?:\s+(\S+))?(?:\s+([\s\S]*))?$/);
+        const command = (commandMatch?.[1] || parts[1])?.toLowerCase();
         const args = parts.slice(2);
+        const rawArgs = commandMatch?.[2] ?? '';
+
+        if (command && command !== 'announce' && command !== 'test_announce') {
+            try {
+                const waiting = await this.getAnnouncementWaiting(userId);
+                if (waiting) {
+                    await this.clearAnnouncementWaiting(userId);
+                }
+            } catch (error) {
+                console.error('Error clearing announcement waiting state:', error);
+            }
+        }
 
         switch (command) {
             case 'help':
@@ -112,6 +185,16 @@ export class AdminPanel {
             case 'test_broadcast':
             case 'test_notify':
                 await this.testBroadcast(chatId, args.join(' ').trim() || null);
+                break;
+            case 'announce':
+                await this.handleAnnounceCommand(chatId, userId, rawArgs, message);
+                break;
+            case 'test_announce':
+                await this.handleTestAnnounceCommand(chatId, userId, rawArgs, message);
+                break;
+            case 'announce_cancel':
+                await this.clearAnnouncementWaiting(userId);
+                await this.sendMessage(chatId, '❌ Режим ожидания объявления отменён.');
                 break;
             case 'check_updates':
                 await this.manualCheckUpdates(chatId);
@@ -268,6 +351,10 @@ export class AdminPanel {
             return false;
         }
 
+        if (data && data.startsWith(ANNOUNCEMENT_CALLBACK_PREFIX)) {
+            return await this.handleAnnouncementCallback(chatId, messageId, data, userId, ctx);
+        }
+
         if (data === 'admin_broadcast_cancel') {
             await this.editMessageText(chatId, messageId, '❌ Рассылка отменена.');
             return true;
@@ -315,6 +402,739 @@ export class AdminPanel {
             }
         }
 
+        return true;
+    }
+
+    /**
+     * Собирает получателей объявления: только пользователи и группы с auto_updates === true,
+     * независимо от типа образования, без дублей и заблокированных чатов.
+     */
+    async getAnnouncementRecipients() {
+        const recipients = [];
+        const seenChatIds = new Set();
+        const blocked = new Set();
+
+        try {
+            const blockedList = await this.getBlockedList();
+            for (const id of blockedList) {
+                blocked.add(String(id));
+            }
+        } catch (error) {
+            console.error('Error loading blocked list for announcement:', error);
+        }
+
+        const addRecipient = (chatId, kind, source) => {
+            if (chatId === undefined || chatId === null) {
+                console.warn(`⚠️ Skipping ${source} without chat id`);
+                return;
+            }
+            if (typeof chatId === 'number' && !Number.isFinite(chatId)) {
+                console.warn(`⚠️ Skipping ${source} with invalid chat id:`, chatId);
+                return;
+            }
+            const normalized = String(chatId).trim();
+            if (!normalized || normalized === 'undefined' || normalized === 'null' || normalized === 'NaN') {
+                console.warn(`⚠️ Skipping ${source} with invalid chat id:`, chatId);
+                return;
+            }
+            if (seenChatIds.has(normalized)) {
+                console.log(`⚠️ Skipping duplicate announcement recipient: ${normalized}`);
+                return;
+            }
+            if (blocked.has(normalized)) {
+                console.log(`🚫 Skipping blocked announcement recipient: ${normalized}`);
+                return;
+            }
+
+            seenChatIds.add(normalized);
+            recipients.push({ chatId, kind });
+        };
+
+        let users = [];
+        let groups = [];
+        try {
+            users = await this.userStorage.getAllUsers();
+        } catch (error) {
+            console.error('Error loading users for announcement:', error);
+        }
+        try {
+            groups = await this.groupStorage.getAllGroups();
+        } catch (error) {
+            console.error('Error loading groups for announcement:', error);
+        }
+
+        for (const user of users || []) {
+            if (!user || user.auto_updates !== true) continue;
+            addRecipient(user.user_id ?? user.id, 'user', 'user');
+        }
+
+        for (const group of groups || []) {
+            if (!group || group.auto_updates !== true) continue;
+            addRecipient(group.group_id ?? group.id, 'group', 'group');
+        }
+
+        return recipients;
+    }
+
+    /**
+     * Формирует получателей для тестовой рассылки из переданных chat ID.
+     */
+    buildTestAnnouncementRecipients(targetChatIds) {
+        const recipients = [];
+        const seenChatIds = new Set();
+
+        for (const rawChatId of targetChatIds || []) {
+            if (rawChatId === undefined || rawChatId === null) continue;
+            if (typeof rawChatId === 'number' && !Number.isFinite(rawChatId)) continue;
+            const normalized = String(rawChatId).trim();
+            if (!normalized || normalized === 'undefined' || normalized === 'null' || normalized === 'NaN') continue;
+            if (seenChatIds.has(normalized)) continue;
+            seenChatIds.add(normalized);
+
+            const isGroup = (typeof rawChatId === 'number' && rawChatId < 0) ||
+                (typeof rawChatId === 'string' && normalized.startsWith('-'));
+            recipients.push({ chatId: rawChatId, kind: isGroup ? 'group' : 'user' });
+        }
+
+        return recipients;
+    }
+
+    /**
+     * Отправляет текст объявления как обычное новое сообщение (sendMessage),
+     * без пересылки, подписи и дополнительных заголовков.
+     * HTML-спецсимволы экранируются; при ошибке parse_mode есть fallback на обычный текст.
+     */
+    async sendAnnouncementMessage(chatId, text) {
+        const url = `https://api.telegram.org/bot${this.env.BOT_TOKEN}/sendMessage`;
+        const htmlText = escapeHtml(text);
+        const payloads = [
+            { chat_id: chatId, text: htmlText, parse_mode: 'HTML' },
+            { chat_id: chatId, text: String(text) }
+        ];
+
+        for (let index = 0; index < payloads.length; index++) {
+            const body = payloads[index];
+            try {
+                const response = await fetch(url, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(body)
+                });
+
+                let data = null;
+                try {
+                    data = await response.json();
+                } catch (parseError) {
+                    data = null;
+                }
+
+                const httpOk = typeof response.ok === 'boolean' ? response.ok : true;
+                if (httpOk && data?.ok !== false) {
+                    return true;
+                }
+
+                const description = data?.description || '';
+                if (index === 0) {
+                    const isParseError = /parse|entit|tag|html|unsupported/i.test(description) ||
+                        (!description && response.status === 400);
+                    if (isParseError) {
+                        console.warn(`⚠️ HTML send failed for ${chatId}, falling back to plain text:`, description || response.status);
+                        continue;
+                    }
+                }
+
+                console.error(`❌ Failed to send announcement to ${chatId}:`, description || response.status || 'unknown error');
+                return false;
+            } catch (error) {
+                console.error(`💥 Error sending announcement to ${chatId}:`, error);
+                return false;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Копирует готовое сообщение объявления любого типа через copyMessage.
+     * Без подписи, caption, reply_markup и каких-либо добавленных ботом полей.
+     */
+    async sendAnnouncementCopy(chatId, sourceChatId, sourceMessageId) {
+        const url = `https://api.telegram.org/bot${this.env.BOT_TOKEN}/copyMessage`;
+        const body = {
+            chat_id: chatId,
+            from_chat_id: sourceChatId,
+            message_id: sourceMessageId
+        };
+
+        try {
+            const response = await fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body)
+            });
+
+            let data = null;
+            try {
+                data = await response.json();
+            } catch (parseError) {
+                data = null;
+            }
+
+            const httpOk = typeof response.ok === 'boolean' ? response.ok : true;
+            if (httpOk && data?.ok !== false) {
+                return true;
+            }
+
+            console.error(`❌ Failed to copy announcement to ${chatId}:`,
+                data?.description || response.status || 'unknown error');
+            return false;
+        } catch (error) {
+            console.error(`💥 Error copying announcement to ${chatId}:`, error);
+            return false;
+        }
+    }
+
+    async deliverAnnouncementToRecipients(recipients, sendToRecipient) {
+        let sentCount = 0;
+        const failed = [];
+
+        for (let i = 0; i < recipients.length; i += ANNOUNCEMENT_BATCH_SIZE) {
+            const batch = recipients.slice(i, i + ANNOUNCEMENT_BATCH_SIZE);
+            const results = await Promise.all(batch.map(async (recipient) => ({
+                recipient,
+                success: await sendToRecipient(recipient)
+            })));
+
+            for (const result of results) {
+                if (result.success) {
+                    sentCount++;
+                } else {
+                    failed.push(`${result.recipient.kind}_${result.recipient.chatId}`);
+                }
+            }
+
+            if (i + ANNOUNCEMENT_BATCH_SIZE < recipients.length) {
+                await sleep(ANNOUNCEMENT_BATCH_DELAY_MS);
+            }
+        }
+
+        return { sentCount, total: recipients.length, failed };
+    }
+
+    async resolveAnnouncementRecipients(options = {}) {
+        if (Array.isArray(options.targetChatIds)) {
+            const recipients = this.buildTestAnnouncementRecipients(options.targetChatIds);
+            console.log(`🧪 Test announcement recipients: ${recipients.map(r => `${r.kind}_${r.chatId}`).join(', ')}`);
+            return recipients;
+        }
+
+        const recipients = await this.getAnnouncementRecipients();
+        const userCount = recipients.filter(r => r.kind === 'user').length;
+        console.log(`📨 Announcement recipients: ${userCount} users, ${recipients.length - userCount} groups with auto-updates`);
+        return recipients;
+    }
+
+    /**
+     * Рассылает текстовое объявление получателям с автообновлениями либо по явному списку chat ID (тест).
+     */
+    async broadcastAnnouncement(text, options = {}) {
+        try {
+            if (typeof text !== 'string' || text.trim().length === 0) {
+                return { sentCount: 0, total: 0, failed: [], error: 'Пустой текст объявления' };
+            }
+
+            const recipients = await this.resolveAnnouncementRecipients(options);
+            if (recipients.length === 0) {
+                console.log('No recipients found for announcement');
+                return { sentCount: 0, total: 0, failed: [] };
+            }
+
+            const result = await this.deliverAnnouncementToRecipients(
+                recipients,
+                recipient => this.sendAnnouncementMessage(recipient.chatId, text)
+            );
+
+            console.log(`📨 Announcement sent: ${result.sentCount}/${result.total}`);
+            if (result.failed.length > 0) {
+                console.error(`❌ Failed to send announcement to ${result.failed.length} recipients: ${result.failed.join(', ')}`);
+            }
+            return result;
+        } catch (error) {
+            console.error('Error broadcasting announcement:', error);
+            return { sentCount: 0, total: 0, failed: [], error: error.message };
+        }
+    }
+
+    /**
+     * Рассылает сообщение объявления любого типа через copyMessage.
+     */
+    async broadcastAnnouncementCopy(sourceChatId, sourceMessageId, options = {}) {
+        try {
+            if (sourceChatId && typeof sourceChatId === 'object') {
+                const source = sourceChatId;
+                if (sourceMessageId && typeof sourceMessageId === 'object') {
+                    options = sourceMessageId;
+                }
+                sourceChatId = source.sourceChatId ?? source.chat_id ?? source.chatId;
+                sourceMessageId = source.sourceMessageId ?? source.message_id ?? source.messageId;
+            }
+
+            if (sourceChatId === undefined || sourceChatId === null ||
+                sourceMessageId === undefined || sourceMessageId === null) {
+                return { sentCount: 0, total: 0, failed: [], error: 'Не указано исходное сообщение объявления' };
+            }
+
+            const recipients = await this.resolveAnnouncementRecipients(options);
+            if (recipients.length === 0) {
+                console.log('No recipients found for announcement copy');
+                return { sentCount: 0, total: 0, failed: [] };
+            }
+
+            const result = await this.deliverAnnouncementToRecipients(
+                recipients,
+                recipient => this.sendAnnouncementCopy(recipient.chatId, sourceChatId, sourceMessageId)
+            );
+
+            console.log(`📨 Announcement copy sent: ${result.sentCount}/${result.total}`);
+            if (result.failed.length > 0) {
+                console.error(`❌ Failed to copy announcement to ${result.failed.length} recipients: ${result.failed.join(', ')}`);
+            }
+            return result;
+        } catch (error) {
+            console.error('Error broadcasting announcement copy:', error);
+            return { sentCount: 0, total: 0, failed: [], error: error.message };
+        }
+    }
+
+    async broadcastPendingAnnouncement(pending, options = {}) {
+        if (!pending) {
+            return { sentCount: 0, total: 0, failed: [], error: 'Объявление не найдено' };
+        }
+        if (pending.type === 'copy') {
+            return await this.broadcastAnnouncementCopy(pending.sourceChatId, pending.sourceMessageId, options);
+        }
+        return await this.broadcastAnnouncement(pending.text, options);
+    }
+
+    buildAnnouncementKeyboard(token) {
+        return {
+            inline_keyboard: [
+                [{ text: '✅ Отправить всем', callback_data: `admin_announce_send_${token}` }],
+                [{ text: '🧪 Тест (3 ID)', callback_data: `admin_announce_test_${token}` }],
+                [{ text: '❌ Отмена', callback_data: `admin_announce_cancel_${token}` }]
+            ]
+        };
+    }
+
+    getAnnouncementStorageKey(token) {
+        return `${ANNOUNCEMENT_TOKEN_PREFIX}${token}`;
+    }
+
+    async savePendingAnnouncement(token, payload, userId) {
+        const createdAt = new Date().toISOString();
+        const record = typeof payload === 'string'
+            ? { type: 'text', text: payload, createdBy: userId, createdAt }
+            : { ...(payload || {}), createdBy: userId, createdAt };
+
+        await this.adminStorage.put(
+            this.getAnnouncementStorageKey(token),
+            JSON.stringify(record),
+            { expirationTtl: ANNOUNCEMENT_TTL_SECONDS }
+        );
+    }
+
+    async getPendingAnnouncement(token) {
+        if (!token) return null;
+        try {
+            const raw = await this.adminStorage.get(this.getAnnouncementStorageKey(token));
+            if (!raw) return null;
+
+            let parsed;
+            try {
+                parsed = JSON.parse(raw);
+            } catch (parseError) {
+                return { type: 'text', text: raw };
+            }
+
+            if (typeof parsed === 'string') {
+                return { type: 'text', text: parsed };
+            }
+            if (!parsed || typeof parsed !== 'object') {
+                return null;
+            }
+
+            if (parsed.type === 'copy' ||
+                parsed.message_id !== undefined || parsed.sourceMessageId !== undefined) {
+                const sourceChatId = parsed.sourceChatId ?? parsed.chat_id ?? parsed.from_chat_id;
+                const sourceMessageId = parsed.sourceMessageId ?? parsed.message_id;
+                if (sourceChatId === undefined || sourceChatId === null ||
+                    sourceMessageId === undefined || sourceMessageId === null) {
+                    return null;
+                }
+                return {
+                    ...parsed,
+                    type: 'copy',
+                    sourceChatId,
+                    sourceMessageId
+                };
+            }
+
+            if (typeof parsed.text === 'string') {
+                return { ...parsed, type: 'text', text: parsed.text };
+            }
+
+            return null;
+        } catch (error) {
+            console.error('Error loading pending announcement:', error);
+            return null;
+        }
+    }
+
+    async deletePendingAnnouncement(token) {
+        if (!token) return;
+        try {
+            await this.adminStorage.delete(this.getAnnouncementStorageKey(token));
+        } catch (error) {
+            console.error('Error deleting pending announcement:', error);
+        }
+    }
+
+    getAnnouncementWaitKey(userId) {
+        return `${ANNOUNCEMENT_WAIT_PREFIX}${userId}`;
+    }
+
+    async setAnnouncementWaiting(userId, chatId, mode = 'announce') {
+        await this.adminStorage.put(
+            this.getAnnouncementWaitKey(userId),
+            JSON.stringify({ chatId, mode, createdAt: new Date().toISOString() }),
+            { expirationTtl: ANNOUNCEMENT_WAIT_TTL_SECONDS }
+        );
+    }
+
+    async getAnnouncementWaiting(userId) {
+        try {
+            const raw = await this.adminStorage.get(this.getAnnouncementWaitKey(userId));
+            if (!raw) return null;
+            try {
+                const parsed = JSON.parse(raw);
+                if (parsed && typeof parsed === 'object') return parsed;
+            } catch (parseError) {
+                return { chatId: null, mode: 'announce' };
+            }
+            return null;
+        } catch (error) {
+            console.error('Error loading announcement waiting state:', error);
+            return null;
+        }
+    }
+
+    async clearAnnouncementWaiting(userId) {
+        try {
+            await this.adminStorage.delete(this.getAnnouncementWaitKey(userId));
+        } catch (error) {
+            console.error('Error clearing announcement waiting state:', error);
+        }
+    }
+
+    async handleAnnouncementInput(message, ctx = null) {
+        try {
+            const userId = message?.from?.id;
+            if (userId === undefined || userId === null) return false;
+            if (!await this.isAdmin(userId)) return false;
+
+            const waiting = await this.getAnnouncementWaiting(userId);
+            if (!waiting) return false;
+
+            if (typeof message.text === 'string' && message.text.startsWith('/admin')) {
+                return false;
+            }
+
+            const chatId = message.chat?.id ?? waiting.chatId;
+            const sourceChatId = message.chat?.id;
+            const sourceMessageId = message.message_id;
+
+            await this.clearAnnouncementWaiting(userId);
+
+            if (sourceChatId === undefined || sourceChatId === null ||
+                sourceMessageId === undefined || sourceMessageId === null) {
+                await this.sendMessage(chatId, '❌ Не удалось определить сообщение для объявления. Попробуйте снова.');
+                return true;
+            }
+
+            if (waiting.mode === 'test') {
+                await this.handleTestAnnouncementFromSource(chatId, sourceChatId, sourceMessageId);
+            } else {
+                await this.createAnnouncementPreviewFromSource(chatId, userId, sourceChatId, sourceMessageId, message);
+            }
+            return true;
+        } catch (error) {
+            console.error('Error handling announcement input:', error);
+            try {
+                const chatId = message?.chat?.id;
+                if (chatId !== undefined && chatId !== null) {
+                    await this.sendMessage(chatId, '❌ Ошибка при обработке сообщения объявления.');
+                }
+            } catch (sendError) {
+                console.error('Error sending announcement input failure:', sendError);
+            }
+            return true;
+        }
+    }
+
+    async createAnnouncementPreviewFromSource(chatId, userId, sourceChatId, sourceMessageId, sourceMessage = null) {
+        const recipients = await this.getAnnouncementRecipients();
+        const userCount = recipients.filter(r => r.kind === 'user').length;
+        const groupCount = recipients.length - userCount;
+
+        const token = generateAnnouncementToken();
+        const sourceType = describeAnnouncementSource(sourceMessage);
+        await this.savePendingAnnouncement(token, {
+            type: 'copy',
+            chat_id: sourceChatId,
+            message_id: sourceMessageId,
+            source_type: sourceType
+        }, userId);
+
+        const snippet = getAnnouncementSnippet(sourceMessage);
+        let previewText = `<b>📢 Предпросмотр объявления</b>\n\n` +
+            `📎 Тип: <b>${escapeHtml(sourceType)}</b>\n`;
+        if (snippet) {
+            previewText += `\n${escapeHtml(truncateAnnouncementPreview(snippet))}\n`;
+        }
+        previewText += `\n👥 Получателей с автообновлениями: <b>${recipients.length}</b> ` +
+            `(пользователей: ${userCount}, групп: ${groupCount})\n` +
+            `🧪 Тестовых ID: <b>${TEST_NOTIFICATION_CHAT_IDS.length}</b>\n\n` +
+            `Объявление будет скопировано получателям как новое сообщение от бота (без пометки пересылки).\n` +
+            `Подтвердите рассылку, отправьте тест на 3 ID или отмените:`;
+
+        await this.sendMessage(chatId, previewText, this.buildAnnouncementKeyboard(token));
+    }
+
+    async createAnnouncementPreviewFromText(chatId, userId, announcementText) {
+        const recipients = await this.getAnnouncementRecipients();
+        const userCount = recipients.filter(r => r.kind === 'user').length;
+        const groupCount = recipients.length - userCount;
+
+        const token = generateAnnouncementToken();
+        await this.savePendingAnnouncement(token, announcementText, userId);
+
+        const previewBody = escapeHtml(truncateAnnouncementPreview(announcementText));
+        const previewText =
+            `<b>📢 Предпросмотр объявления</b>\n\n` +
+            `${previewBody}\n\n` +
+            `👥 Получателей с автообновлениями: <b>${recipients.length}</b> ` +
+            `(пользователей: ${userCount}, групп: ${groupCount})\n` +
+            `🧪 Тестовых ID: <b>${TEST_NOTIFICATION_CHAT_IDS.length}</b>\n\n` +
+            `Подтвердите рассылку, отправьте тест на 3 ID или отмените:`;
+
+        await this.sendMessage(chatId, previewText, this.buildAnnouncementKeyboard(token));
+    }
+
+    async handleTestAnnouncementFromSource(chatId, sourceChatId, sourceMessageId) {
+        await this.sendMessage(chatId,
+            `🧪 Запускаю тестовую рассылку объявления на тестовые ID: ${TEST_NOTIFICATION_CHAT_IDS.join(', ')}`
+        );
+
+        const result = await this.broadcastAnnouncementCopy(sourceChatId, sourceMessageId, {
+            targetChatIds: TEST_NOTIFICATION_CHAT_IDS
+        });
+
+        await this.sendMessage(chatId, this.formatAnnouncementResult(result, '🧪 Тестовая рассылка объявления'));
+        return result;
+    }
+
+    formatAnnouncementResult(result, title) {
+        const total = result?.total || 0;
+        const sent = result?.sentCount || 0;
+        const failed = Array.isArray(result?.failed) ? result.failed : [];
+
+        let text = `<b>${escapeHtml(title)}</b>\n\n` +
+            `📤 Отправлено: <b>${sent}/${total}</b>\n` +
+            `❌ Не доставлено: <b>${failed.length}</b>`;
+
+        if (failed.length > 0) {
+            const shown = failed.slice(0, 30);
+            text += `\n\n<b>Не доставлено:</b>\n${shown.map(id => `• ${escapeHtml(id)}`).join('\n')}`;
+            if (failed.length > shown.length) {
+                text += `\n• … и ещё ${failed.length - shown.length}`;
+            }
+        }
+
+        if (result?.error) {
+            text += `\n\n⚠️ Ошибка: ${escapeHtml(result.error)}`;
+        }
+
+        return text;
+    }
+
+    async handleAnnounceCommand(chatId, userId, text, message = null) {
+        if (!await this.isAdmin(userId)) {
+            await this.sendMessage(chatId, '❌ У вас нет прав администратора.');
+            return;
+        }
+
+        const reply = message?.reply_to_message;
+        if (reply && reply.message_id !== undefined && reply.message_id !== null) {
+            try {
+                const sourceChatId = reply.chat?.id ?? message?.chat?.id ?? chatId;
+                await this.createAnnouncementPreviewFromSource(chatId, userId, sourceChatId, reply.message_id, reply);
+            } catch (error) {
+                console.error('Error creating announcement preview from reply:', error);
+                await this.sendMessage(chatId, '❌ Ошибка при создании предпросмотра объявления.');
+            }
+            return;
+        }
+
+        const announcementText = String(text ?? '').trim();
+        if (!announcementText) {
+            try {
+                await this.setAnnouncementWaiting(userId, chatId, 'announce');
+                await this.sendMessage(chatId,
+                    '📢 <b>Режим ожидания объявления</b>\n\n' +
+                    'Отправьте или перешлите боту сообщение объявления любого типа: текст, фото, видео, документ и т.п.\n' +
+                    'Можно также ответить на сообщение командой <code>/admin announce</code>.\n\n' +
+                    'Для отмены: <code>/admin announce_cancel</code>'
+                );
+            } catch (error) {
+                console.error('Error entering announcement waiting mode:', error);
+                await this.sendMessage(chatId, '❌ Ошибка при включении режима ожидания объявления.');
+            }
+            return;
+        }
+
+        if (announcementText.length > ANNOUNCEMENT_MAX_LENGTH) {
+            await this.sendMessage(chatId,
+                `❌ Текст объявления слишком длинный (${announcementText.length} символов). ` +
+                `Максимум: ${ANNOUNCEMENT_MAX_LENGTH}.`
+            );
+            return;
+        }
+
+        try {
+            await this.createAnnouncementPreviewFromText(chatId, userId, announcementText);
+        } catch (error) {
+            console.error('Error creating announcement preview:', error);
+            await this.sendMessage(chatId, '❌ Ошибка при создании предпросмотра объявления.');
+        }
+    }
+
+    async handleTestAnnounceCommand(chatId, userId, text, message = null) {
+        if (!await this.isAdmin(userId)) {
+            await this.sendMessage(chatId, '❌ У вас нет прав администратора.');
+            return;
+        }
+
+        const reply = message?.reply_to_message;
+        if (reply && reply.message_id !== undefined && reply.message_id !== null) {
+            const sourceChatId = reply.chat?.id ?? message?.chat?.id ?? chatId;
+            await this.handleTestAnnouncementFromSource(chatId, sourceChatId, reply.message_id);
+            return;
+        }
+
+        const announcementText = String(text ?? '').trim();
+        if (!announcementText) {
+            try {
+                await this.setAnnouncementWaiting(userId, chatId, 'test');
+                await this.sendMessage(chatId,
+                    '🧪 <b>Режим ожидания тестового объявления</b>\n\n' +
+                    'Отправьте или перешлите боту сообщение объявления любого типа (текст, фото, видео, документ и т.п.) — оно будет скопировано только на 3 тестовых ID.\n' +
+                    'Можно также ответить на сообщение командой <code>/admin test_announce</code>.'
+                );
+            } catch (error) {
+                console.error('Error entering test announcement waiting mode:', error);
+                await this.sendMessage(chatId, '❌ Ошибка при включении режима ожидания тестового объявления.');
+            }
+            return;
+        }
+
+        if (announcementText.length > ANNOUNCEMENT_MAX_LENGTH) {
+            await this.sendMessage(chatId,
+                `❌ Текст объявления слишком длинный (${announcementText.length} символов). ` +
+                `Максимум: ${ANNOUNCEMENT_MAX_LENGTH}.`
+            );
+            return;
+        }
+
+        await this.sendMessage(chatId,
+            `🧪 Запускаю тестовую рассылку объявления на тестовые ID: ${TEST_NOTIFICATION_CHAT_IDS.join(', ')}`
+        );
+
+        const result = await this.broadcastAnnouncement(announcementText, {
+            targetChatIds: TEST_NOTIFICATION_CHAT_IDS
+        });
+
+        await this.sendMessage(chatId, this.formatAnnouncementResult(result, '🧪 Тестовая рассылка объявления'));
+    }
+
+    async handleAnnouncementCallback(chatId, messageId, data, userId, ctx = null) {
+        if (!await this.isAdmin(userId)) {
+            await this.sendMessage(chatId, '❌ У вас нет прав администратора.');
+            return false;
+        }
+
+        if (!data || !data.startsWith(ANNOUNCEMENT_CALLBACK_PREFIX)) {
+            return false;
+        }
+
+        if (data === 'admin_announce_cancel' || data.startsWith('admin_announce_cancel_')) {
+            const token = data.startsWith('admin_announce_cancel_')
+                ? data.slice('admin_announce_cancel_'.length)
+                : '';
+            await this.deletePendingAnnouncement(token);
+            await this.editMessageText(chatId, messageId, '❌ Рассылка объявления отменена.', { inline_keyboard: [] });
+            return true;
+        }
+
+        const isSend = data.startsWith('admin_announce_send_');
+        const isTest = data.startsWith('admin_announce_test_');
+        if (!isSend && !isTest) {
+            return false;
+        }
+
+        const token = data.slice((isSend ? 'admin_announce_send_' : 'admin_announce_test_').length);
+        if (!token) {
+            await this.editMessageText(chatId, messageId, '❌ Некорректная кнопка объявления.', { inline_keyboard: [] });
+            return false;
+        }
+
+        const pending = await this.getPendingAnnouncement(token);
+        if (!pending) {
+            await this.editMessageText(chatId, messageId,
+                '❌ Объявление не найдено или срок действия истёк. Создайте новое командой /admin announce.',
+                { inline_keyboard: [] }
+            );
+            return false;
+        }
+
+        if (isTest) {
+            await this.editMessageText(chatId, messageId,
+                '🧪 Отправляю тестовое объявление на 3 тестовых ID...',
+                this.buildAnnouncementKeyboard(token)
+            );
+
+            const result = await this.broadcastPendingAnnouncement(pending, {
+                targetChatIds: TEST_NOTIFICATION_CHAT_IDS
+            });
+
+            let resultText = this.formatAnnouncementResult(result, '🧪 Тестовая рассылка объявления');
+            if (pending.type === 'text') {
+                resultText += `\n\n<b>📢 Текст объявления:</b>\n${escapeHtml(truncateAnnouncementPreview(pending.text))}`;
+            } else {
+                resultText += `\n\n📎 Тип: <b>${escapeHtml(pending.source_type || 'Сообщение')}</b>`;
+            }
+
+            await this.editMessageText(chatId, messageId, resultText, this.buildAnnouncementKeyboard(token));
+            return true;
+        }
+
+        await this.editMessageText(chatId, messageId,
+            '🔄 Отправляю объявление получателям с автообновлениями...',
+            { inline_keyboard: [] }
+        );
+        await this.deletePendingAnnouncement(token);
+
+        const result = await this.broadcastPendingAnnouncement(pending);
+        await this.sendMessage(chatId, this.formatAnnouncementResult(result, '✅ Рассылка объявления завершена'));
         return true;
     }
 
@@ -578,6 +1398,17 @@ export class AdminPanel {
 /admin reconvert_pdfs - Переконвертировать все PDF файлы
 /admin force_broadcast [Расписание ВО 08.12.2025 - 14.12.2025.xlsx]
 /admin test_broadcast [имя_файла] - Тестовая рассылка только на 3 тестовых ID
+/admin announce - Объявление всем с автообновлениями: текст, фото, видео, документ и т.п.
+/admin announce [текст] - Быстрый предпросмотр текстового объявления
+/admin test_announce - Тестовая отправка объявления на 3 тестовых ID (через copyMessage)
+/admin announce_cancel - Отменить режим ожидания объявления
+
+<b>📢 Объявления:</b>
+• Введите /admin announce и отправьте или перешлите боту готовое сообщение любого типа
+  (текст, фото, видео, документ и т.п.), либо ответьте на сообщение командой /admin announce
+• Получают только пользователи и группы с включёнными автообновлениями (любой тип образования)
+• Сообщение копируется получателям как новое сообщение от бота (copyMessage) без пометки пересылки
+• Перед реальной рассылкой доступны предпросмотр, тест на 3 ID и отмена
 
 <b>📤 Загрузка своего расписания:</b>
 • Просто отправьте боту Excel файл (.xlsx или .xls)
