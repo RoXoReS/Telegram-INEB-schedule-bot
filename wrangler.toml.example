@@ -10,6 +10,7 @@ binding = "BROWSER"
 [vars]
 VK_GROUP_ID = "REPLACE_WITH_YOUR_GROUP_ID"
 ADMIN_ID = "REPLACE_WITH_YOUR_ADMIN_ID"
+WORKER_URL = "https://your-worker.your-subdomain.workers.dev"
 CHECK_INTERVAL_MINUTES = "10"
 MAX_REQUESTS_PER_30SEC = "10"
 

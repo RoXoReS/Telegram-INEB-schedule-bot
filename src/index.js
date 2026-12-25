@@ -4,7 +4,7 @@ import { VKClient } from './vk-api.js';
 import { PDFConverter } from './pdf-converter.js';
 import { CronRateLimiter } from './memory-rate-limiter.js';
 import { AdminPanel } from './admin.js';
-import { broadcastNewSchedule } from './broadcast.js';
+import { broadcastNewSchedule, continueScheduleBroadcastJob, resumeStaleScheduleBroadcastJobs } from './broadcast.js';
 import { getScheduleType, shouldDownloadFile, shouldNotifyForFile } from './schedule-utils.js';
 import { parseEducationType } from './utils.js';
 
@@ -52,6 +52,10 @@ async function handleRequest(request, env, ctx) {
 
     if (request.method === 'POST' && path === '/internal/announcement-continue') {
         return await handleAnnouncementContinuation(request, env, ctx);
+    }
+
+    if (request.method === 'POST' && path === '/internal/schedule-broadcast-continue') {
+        return await handleScheduleBroadcastContinuation(request, env, ctx);
     }
 
     if (path === '/status') {
@@ -382,6 +386,47 @@ async function handleAnnouncementContinuation(request, env, ctx) {
     }
 }
 
+/**
+ * Внутренний эндпоинт для продолжения очереди уведомлений о расписании.
+ * Авторизация — случайный секрет конкретной задачи из ADMIN_STORAGE.
+ */
+async function handleScheduleBroadcastContinuation(request, env, ctx) {
+    try {
+        let body;
+        try {
+            body = await request.json();
+        } catch (error) {
+            return new Response('Bad Request', { status: 400 });
+        }
+
+        const jobId = typeof body?.jobId === 'string' ? body.jobId : '';
+        const secret = typeof body?.secret === 'string' ? body.secret : '';
+        if (!/^[A-Za-z0-9_-]{1,64}$/.test(jobId) || !/^[A-Za-z0-9_-]{16,128}$/.test(secret)) {
+            return new Response('Forbidden', { status: 403 });
+        }
+        const expectedOffset = Number.isInteger(body?.expectedOffset) && body.expectedOffset >= 0
+            ? body.expectedOffset
+            : undefined;
+
+        const result = await continueScheduleBroadcastJob(env, jobId, secret, {
+            ctx,
+            origin: new URL(request.url).origin,
+            expectedOffset
+        });
+
+        if (result?.status === 404) {
+            return new Response('Not Found', { status: 404 });
+        }
+        if (result?.status === 403) {
+            return new Response('Forbidden', { status: 403 });
+        }
+        return new Response('OK', { status: 200 });
+    } catch (error) {
+        console.error('💥 Error handling schedule broadcast continuation:', error);
+        return new Response('Error', { status: 500 });
+    }
+}
+
 async function checkForUpdates(env) {
     try {
         console.log('🔍 Checking for updates...');
@@ -634,19 +679,25 @@ async function resumeStaleAnnouncementJobs(env, ctx) {
             new GroupStorage(env),
             new ScheduleStorage(env)
         );
-        await adminPanel.resumeStaleAnnouncementJobs(ctx);
+        return await adminPanel.resumeStaleAnnouncementJobs(ctx);
     } catch (error) {
         console.error('Error resuming stale announcement jobs:', error);
+        return 0;
     }
 }
 
 async function handleScheduled(event, env, ctx) {
     console.log('⏰ Scheduled check triggered');
 
-    // Ежеминутный cron занимается только досылкой очереди объявлений,
+    // Ежеминутный cron занимается только досылкой очередей объявлений и уведомлений,
     // чтобы не запускать проверку расписаний каждую минуту.
     if (event?.cron === '* * * * *') {
-        ctx.waitUntil(resumeStaleAnnouncementJobs(env, ctx));
+        ctx.waitUntil((async () => {
+            const resumedAnnouncements = await resumeStaleAnnouncementJobs(env, ctx);
+            if (!resumedAnnouncements) {
+                await resumeStaleScheduleBroadcastJobs(env, ctx);
+            }
+        })());
         return;
     }
 
