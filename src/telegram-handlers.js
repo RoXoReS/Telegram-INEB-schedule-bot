@@ -343,7 +343,7 @@ export class TelegramHandlers {
             
             if (currentSchedule) {
                 const periodInfo = this.getSchedulePeriodInfo(currentSchedule.fileName);
-                const caption = this.buildScheduleCaption(periodInfo, 'текущая', currentSchedule.fileName);
+                const caption = this.buildScheduleCaption(periodInfo, 'текущая');
                 await this.sendScheduleAsPDF(chatId, currentSchedule.fileName, caption, statusId);
             } else {
                 await this.editOrSendMessage(chatId, statusId, `❌ Не найдено расписание на текущую неделю для ${educationType}.`);
@@ -370,7 +370,7 @@ export class TelegramHandlers {
             
             if (nextSchedule) {
                 const periodInfo = this.getSchedulePeriodInfo(nextSchedule.fileName);
-                const caption = this.buildScheduleCaption(periodInfo, 'следующая', nextSchedule.fileName);
+                const caption = this.buildScheduleCaption(periodInfo, 'следующая');
                 await this.sendScheduleAsPDF(chatId, nextSchedule.fileName, caption, statusId);
             } else {
                 await this.editOrSendMessage(chatId, statusId, `❌ Не найдено расписание на следующую неделю для ${educationType}.`);
@@ -398,7 +398,7 @@ export class TelegramHandlers {
             if (schedule) {
                 const periodInfo = this.getSchedulePeriodInfo(schedule.fileName);
                 const weekText = weekOffset === 0 ? 'текущая' : 'следующая';
-                const caption = this.buildScheduleCaption(periodInfo, weekText, schedule.fileName);
+                const caption = this.buildScheduleCaption(periodInfo, weekText);
                 await this.sendScheduleAsPDF(chatId, schedule.fileName, caption, statusMessageId);
             } else {
                 const weekText = weekOffset === 0 ? 'текущую' : 'следующую';
@@ -411,11 +411,9 @@ export class TelegramHandlers {
         }
     }
 
-    buildScheduleCaption(periodInfo, weekText, fileName) {
+    buildScheduleCaption(periodInfo, weekText) {
         return `🗓️ <b>${escapeHtml(periodInfo)}</b>\n` +
-            `📅 Неделя ${escapeHtml(weekText)}\n\n` +
-            `  ━━━━━━━━━━━━━━\n` +
-            `  <i>${escapeHtml(fileName)}</i>`;
+            `📅 Неделя ${escapeHtml(weekText)}`;
     }
 
     async sendScheduleAsPDF(chatId, scheduleFileName, caption = '', statusMessageId = null) {

@@ -1,6 +1,6 @@
 import { UserStorage, GroupStorage, ScheduleStorage } from './storage.js';
 import { getScheduleType, shouldNotifyForFile } from './schedule-utils.js';
-import { escapeHtml, parseEducationType } from './utils.js';
+import { parseEducationType } from './utils.js';
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 const MAX_SEND_ATTEMPTS = 4;
@@ -273,8 +273,6 @@ export async function broadcastNewSchedule(env, file, isUpdate = false, options 
             console.log(`❌ Неправильный тип уведомления: scheduleType=${scheduleType}, isUpdate=${isUpdate}`);
             return { sentCount: 0, total: 0, failed: [], skipped: true };
         }
-
-        broadcastMessage += `\n\n  ━━━━━━━━━━━━━━\n  <i>${escapeHtml(file.fileName)}</i>`;
 
         // Загружаем файл один раз для всех получателей
         const cachedPdf = await scheduleStorage.pdfCache.getPDF(file.fileName);
