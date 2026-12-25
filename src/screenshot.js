@@ -367,6 +367,26 @@ const inFlightScreenshotSets = new Map();
 const MSHOTS_POLL_ATTEMPTS = 7;
 const MSHOTS_POLL_DELAY_MS = 2500;
 
+// На Workers Free Quick Actions ограничены: 1 запрос раз в 10 секунд.
+// Разносим запуски в рамках изолята и повторяем при 429 с учётом Retry-After.
+const BROWSER_RUN_MIN_INTERVAL_MS = 10500;
+const BROWSER_RUN_MAX_ATTEMPTS = 3;
+const BROWSER_RUN_DEFAULT_RETRY_MS = 11000;
+let browserRunLastRequestAt = 0;
+let browserRunSlotChain = Promise.resolve();
+
+async function acquireBrowserRunSlot() {
+    const slot = browserRunSlotChain.then(async () => {
+        const waitMs = browserRunLastRequestAt + BROWSER_RUN_MIN_INTERVAL_MS - Date.now();
+        if (waitMs > 0) {
+            await sleep(waitMs);
+        }
+        browserRunLastRequestAt = Date.now();
+    });
+    browserRunSlotChain = slot.catch(() => {});
+    return slot;
+}
+
 function normalizeVersionValue(value) {
     if (value === undefined || value === null) return null;
     if (value instanceof Date) {
@@ -612,32 +632,53 @@ async function fetchScreenshotViaBrowserRun(env, targetUrl) {
         return null;
     }
 
-    const response = await browser.quickAction('screenshot', {
-        url: targetUrl,
-        actionTimeout: 25000,
-        viewport: { width: 430, height: 932 },
-        screenshotOptions: { fullPage: true, type: 'png' },
-        gotoOptions: { waitUntil: 'networkidle2', timeout: 20000 },
-        waitForSelector: { selector: '.group-table.active', timeout: 15000 },
-        waitForTimeout: 800
-    });
+    for (let attempt = 1; attempt <= BROWSER_RUN_MAX_ATTEMPTS; attempt++) {
+        await acquireBrowserRunSlot();
 
-    if (!response) {
-        throw new Error('Browser Run returned no response');
+        const response = await browser.quickAction('screenshot', {
+            url: targetUrl,
+            actionTimeout: 25000,
+            viewport: { width: 430, height: 932 },
+            screenshotOptions: { fullPage: true, type: 'png' },
+            gotoOptions: { waitUntil: 'networkidle2', timeout: 20000 },
+            waitForSelector: { selector: '.group-table.active', timeout: 15000 },
+            waitForTimeout: 800
+        });
+
+        if (!response) {
+            throw new Error('Browser Run returned no response');
+        }
+
+        if (response.ok === false) {
+            const errorText = await response.text().catch(() => '');
+            const status = Number(response.status);
+            const isTransientRateLimit = status === 429 &&
+                !/time limit exceeded|daily/i.test(errorText);
+
+            if (isTransientRateLimit && attempt < BROWSER_RUN_MAX_ATTEMPTS) {
+                const retryAfterRaw = response.headers?.get?.('retry-after');
+                const retryAfterSeconds = Number(retryAfterRaw);
+                const waitMs = Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
+                    ? Math.ceil(retryAfterSeconds * 1000) + 500
+                    : BROWSER_RUN_DEFAULT_RETRY_MS;
+                console.warn(`⚠️ Browser Run rate limited (attempt ${attempt}/${BROWSER_RUN_MAX_ATTEMPTS}), retrying in ${waitMs}ms`);
+                await sleep(waitMs);
+                continue;
+            }
+
+            throw new Error(`HTTP ${status}: ${String(errorText).slice(0, 200)}`);
+        }
+
+        const contentType = response.headers?.get?.('content-type') || '';
+        const buffer = await response.arrayBuffer();
+        const image = validateScreenshotImage(buffer, contentType);
+        if (!image) {
+            throw new Error(`Invalid image (${contentType || 'unknown type'}, ${buffer.byteLength} bytes)`);
+        }
+        return image;
     }
 
-    if (response.ok === false) {
-        const errorText = await response.text().catch(() => '');
-        throw new Error(`HTTP ${response.status}: ${String(errorText).slice(0, 200)}`);
-    }
-
-    const contentType = response.headers?.get?.('content-type') || '';
-    const buffer = await response.arrayBuffer();
-    const image = validateScreenshotImage(buffer, contentType);
-    if (!image) {
-        throw new Error(`Invalid image (${contentType || 'unknown type'}, ${buffer.byteLength} bytes)`);
-    }
-    return image;
+    throw new Error('Browser Run rate limit retries exhausted');
 }
 
 export function buildMshotsUrl(targetUrl) {
