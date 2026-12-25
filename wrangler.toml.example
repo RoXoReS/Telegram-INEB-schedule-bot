@@ -1,7 +1,11 @@
 name = "schedule-bot"
-compatibility_date = "2023-10-01"
+compatibility_date = "2026-03-24"
 compatibility_flags = ["nodejs_compat"]
 main = "src/index.js"
+
+# Browser Run binding для экспериментальных скриншотов расписания (Quick Actions)
+[browser]
+binding = "BROWSER"
 
 [vars]
 VK_GROUP_ID = "REPLACE_WITH_YOUR_GROUP_ID"

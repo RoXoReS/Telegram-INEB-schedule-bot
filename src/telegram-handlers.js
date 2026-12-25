@@ -1,4 +1,5 @@
 import { parseEducationType, getWeekStart, getWeekEnd, escapeHtml } from './utils.js';
+import { fetchScheduleGroups, fetchScheduleScreenshot } from './screenshot.js';
 import { 
     getScheduleType, 
     extractDatesFromFileName, 
@@ -27,6 +28,8 @@ export class TelegramHandlers {
                         education_type: 'СПО',
                         auto_updates: true,
                         file_type: 'pdf',
+                        experimental_screenshot: false,
+                        selected_group: null,
                         created_at: new Date().toISOString(),
                         updated_at: new Date().toISOString()
                     };
@@ -53,6 +56,8 @@ export class TelegramHandlers {
                     education_type: 'СПО',
                     auto_updates: true,
                     file_type: 'pdf',
+                    experimental_screenshot: false,
+                    selected_group: null,
                     created_at: new Date().toISOString(),
                     updated_at: new Date().toISOString()
                 };
@@ -125,6 +130,8 @@ export class TelegramHandlers {
 <b>Текущие настройки:</b>
 • 🎓 Тип образования: <b>${entity.education_type || 'Не установлен'}</b>
 • 🔄 Автообновления: <b>${entity.auto_updates ? 'Включены' : 'Выключены'}</b>
+• 🧪 Скриншот расписания: <b>${entity.experimental_screenshot ? 'Включен' : 'Выключен'}</b>
+• 👥 Группа для скриншота: <b>${entity.selected_group || 'Не выбрана'}</b>
 
 <i>Используйте кнопки ниже для изменения настроек.</i>
                 `.trim();
@@ -133,7 +140,7 @@ export class TelegramHandlers {
                     keyboard: [
                         ["🎓 Сменить тип образования", "🔄 Автообновления"],
                         ["📅 Текущая неделя", "📅 Следующая неделя"],
-                        ["🏠 Главное меню"]
+                        ["🧪 Экспериментальные", "🏠 Главное меню"]
                     ],
                     resize_keyboard: true
                 };
@@ -168,6 +175,8 @@ export class TelegramHandlers {
 <b>Текущие настройки:</b>
 • 🎓 Тип образования: <b>${entity.education_type || 'Не установлен'}</b>
 • 🔄 Автообновления: <b>${entity.auto_updates ? 'Включены' : 'Выключены'}</b>
+• 🧪 Скриншот расписания: <b>${entity.experimental_screenshot ? 'Включен' : 'Выключен'}</b>
+• 👥 Группа для скриншота: <b>${entity.selected_group || 'Не выбрана'}</b>
 
 Выберите настройку для изменения:
             `.trim();
@@ -184,6 +193,12 @@ export class TelegramHandlers {
                         { 
                             text: `🔄 Автообновления: ${entity.auto_updates ? 'ВКЛ' : 'ВЫКЛ'}`, 
                             callback_data: 'group_toggle_auto_updates' 
+                        }
+                    ],
+                    [
+                        {
+                            text: '🧪 Экспериментальные функции',
+                            callback_data: 'exp_menu'
                         }
                     ],
                     [
@@ -215,6 +230,190 @@ export class TelegramHandlers {
         } catch (error) {
             console.error('Error handling group setup:', error);
             await this.sendMessage(chatId, '❌ Ошибка настройки группы.');
+        }
+    }
+
+    async loadSettingsEntity(chatId, userId, chatType) {
+        if (chatType === 'private') {
+            return (await this.userStorage.getUser(userId)) || (await this.ensureUserExists(userId, chatType));
+        }
+        return (await this.groupStorage.getGroup(chatId)) || (await this.ensureGroupExists(chatId));
+    }
+
+    async saveSettingsEntity(chatId, userId, chatType, entity) {
+        entity.updated_at = new Date().toISOString();
+        if (chatType === 'private') {
+            return await this.userStorage.saveUser(userId, entity);
+        }
+        return await this.groupStorage.saveGroup(chatId, entity);
+    }
+
+    async showExperimentalMenu(chatId, userId, chatType, messageId = null) {
+        try {
+            const entity = await this.loadSettingsEntity(chatId, userId, chatType);
+            const enabled = entity?.experimental_screenshot === true;
+            const selectedGroup = entity?.selected_group || null;
+
+            const text = `<b>🧪 Экспериментальные функции</b>\n\n` +
+                `• 📸 Скриншот расписания: <b>${enabled ? 'Включен' : 'Выключен'}</b>\n` +
+                `• 👥 Группа для скриншота: <b>${escapeHtml(selectedGroup || 'Не выбрана')}</b>\n\n` +
+                `<i>Если скриншот не получится, бот пришлёт расписание обычным файлом.</i>`;
+
+            const keyboard = {
+                inline_keyboard: [
+                    [
+                        {
+                            text: `📸 Скриншот расписания: ${enabled ? 'ВКЛ' : 'ВЫКЛ'}`,
+                            callback_data: 'exp_toggle_screenshot'
+                        }
+                    ],
+                    [
+                        {
+                            text: `👥 Выбрать группу${selectedGroup ? `: ${selectedGroup}` : ''}`,
+                            callback_data: 'exp_groups_0'
+                        }
+                    ],
+                    [
+                        {
+                            text: '⬅️ Назад',
+                            callback_data: chatType === 'private' ? 'settings' : 'group_exp_back'
+                        }
+                    ]
+                ]
+            };
+
+            if (messageId) {
+                await this.editMessageText(chatId, messageId, text, keyboard);
+            } else {
+                await this.sendMessage(chatId, text, keyboard);
+            }
+        } catch (error) {
+            console.error('Error showing experimental menu:', error);
+            await this.editOrSendMessage(chatId, messageId, '❌ Ошибка загрузки экспериментальных настроек.');
+        }
+    }
+
+    async showExperimentalGroupSelection(chatId, userId, chatType, messageId = null, page = 0, prompt = null) {
+        try {
+            const entity = await this.loadSettingsEntity(chatId, userId, chatType);
+            const educationType = entity?.education_type || 'СПО';
+            const groups = await fetchScheduleGroups(this.env, educationType, 'current');
+
+            if (!groups || groups.length === 0) {
+                const text = '❌ Не удалось получить список групп. Попробуйте позже.';
+                const keyboard = {
+                    inline_keyboard: [[{ text: '⬅️ Назад', callback_data: 'exp_menu' }]]
+                };
+                if (messageId) {
+                    await this.editMessageText(chatId, messageId, text, keyboard);
+                } else {
+                    await this.sendMessage(chatId, text, keyboard);
+                }
+                return;
+            }
+
+            const pageSize = 10;
+            const totalPages = Math.max(1, Math.ceil(groups.length / pageSize));
+            const safePage = Math.min(Math.max(0, Number(page) || 0), totalPages - 1);
+            const start = safePage * pageSize;
+            const pageGroups = groups.slice(start, start + pageSize);
+            const rows = [];
+
+            for (let i = 0; i < pageGroups.length; i += 2) {
+                const row = [];
+                for (let j = i; j < Math.min(i + 2, pageGroups.length); j++) {
+                    const index = start + j;
+                    const name = pageGroups[j];
+                    const isSelected = entity?.selected_group &&
+                        name.trim().toLowerCase() === entity.selected_group.trim().toLowerCase();
+                    row.push({
+                        text: `${isSelected ? '✅ ' : ''}${name}`,
+                        callback_data: `exp_pick_group_${index}`
+                    });
+                }
+                rows.push(row);
+            }
+
+            if (totalPages > 1) {
+                const navRow = [];
+                if (safePage > 0) {
+                    navRow.push({ text: '⬅️ Назад', callback_data: `exp_groups_${safePage - 1}` });
+                }
+                if (safePage < totalPages - 1) {
+                    navRow.push({ text: 'Вперёд ➡️', callback_data: `exp_groups_${safePage + 1}` });
+                }
+                if (navRow.length > 0) rows.push(navRow);
+            }
+
+            rows.push([{ text: '⬅️ Назад', callback_data: 'exp_menu' }]);
+
+            const text = prompt || `<b>👥 Выбор группы</b>\n\n` +
+                `Тип образования: <b>${escapeHtml(educationType)}</b>\n` +
+                `Выберите группу для скриншота:`;
+
+            const keyboard = { inline_keyboard: rows };
+            if (messageId) {
+                await this.editMessageText(chatId, messageId, text, keyboard);
+            } else {
+                await this.sendMessage(chatId, text, keyboard);
+            }
+        } catch (error) {
+            console.error('Error showing experimental groups:', error);
+            await this.editOrSendMessage(chatId, messageId, '❌ Ошибка получения списка групп.');
+        }
+    }
+
+    async toggleExperimentalScreenshot(chatId, userId, chatType, messageId) {
+        try {
+            const entity = await this.loadSettingsEntity(chatId, userId, chatType);
+            if (!entity) {
+                await this.editOrSendMessage(chatId, messageId, '❌ Ошибка загрузки настроек.');
+                return;
+            }
+
+            entity.experimental_screenshot = entity.experimental_screenshot !== true;
+            await this.saveSettingsEntity(chatId, userId, chatType, entity);
+
+            if (entity.experimental_screenshot && !entity.selected_group) {
+                await this.showExperimentalGroupSelection(
+                    chatId,
+                    userId,
+                    chatType,
+                    messageId,
+                    0,
+                    '📸 <b>Скриншот расписания включён!</b>\n\nВыберите группу для скриншота:'
+                );
+                return;
+            }
+
+            await this.showExperimentalMenu(chatId, userId, chatType, messageId);
+        } catch (error) {
+            console.error('Error toggling experimental screenshot:', error);
+            await this.editOrSendMessage(chatId, messageId, '❌ Ошибка изменения настройки.');
+        }
+    }
+
+    async selectExperimentalGroup(chatId, userId, chatType, messageId, index) {
+        try {
+            const entity = await this.loadSettingsEntity(chatId, userId, chatType);
+            if (!entity) {
+                await this.editOrSendMessage(chatId, messageId, '❌ Ошибка загрузки настроек.');
+                return;
+            }
+
+            const educationType = entity.education_type || 'СПО';
+            const groups = await fetchScheduleGroups(this.env, educationType, 'current');
+            if (!groups || !Number.isInteger(index) || index < 0 || index >= groups.length) {
+                await this.showExperimentalGroupSelection(chatId, userId, chatType, messageId, 0);
+                return;
+            }
+
+            entity.selected_group = groups[index];
+            await this.saveSettingsEntity(chatId, userId, chatType, entity);
+            await this.showExperimentalMenu(chatId, userId, chatType, messageId);
+        } catch (error) {
+            console.error('Error selecting experimental group:', error);
+            await this.editOrSendMessage(chatId, messageId, '❌ Ошибка сохранения группы.');
         }
     }
 
@@ -254,6 +453,8 @@ export class TelegramHandlers {
                     await this.sendCurrentWeekSchedule(chatId, entity, chatType);
                 } else if (text === '📅 Следующая неделя') {
                     await this.sendNextWeekSchedule(chatId, entity, chatType);
+                } else if (text === '🧪 Экспериментальные') {
+                    await this.showExperimentalMenu(chatId, userId, chatType);
                 } else if (text === '⚙️ Настройки') {
                     await this.handleSettings(chatId, userId, chatType);
                 } else if (text === '🎓 Сменить тип образования') {
@@ -344,7 +545,10 @@ export class TelegramHandlers {
             if (currentSchedule) {
                 const periodInfo = this.getSchedulePeriodInfo(currentSchedule.fileName);
                 const caption = this.buildScheduleCaption(periodInfo, 'текущая');
-                await this.sendScheduleAsPDF(chatId, currentSchedule.fileName, caption, statusId);
+                const screenshotSent = await this.trySendScheduleScreenshot(chatId, entity, 'current', caption, statusId);
+                if (!screenshotSent) {
+                    await this.sendScheduleAsPDF(chatId, currentSchedule.fileName, caption, statusId);
+                }
             } else {
                 await this.editOrSendMessage(chatId, statusId, `❌ Не найдено расписание на текущую неделю для ${educationType}.`);
             }
@@ -371,7 +575,10 @@ export class TelegramHandlers {
             if (nextSchedule) {
                 const periodInfo = this.getSchedulePeriodInfo(nextSchedule.fileName);
                 const caption = this.buildScheduleCaption(periodInfo, 'следующая');
-                await this.sendScheduleAsPDF(chatId, nextSchedule.fileName, caption, statusId);
+                const screenshotSent = await this.trySendScheduleScreenshot(chatId, entity, 'next', caption, statusId);
+                if (!screenshotSent) {
+                    await this.sendScheduleAsPDF(chatId, nextSchedule.fileName, caption, statusId);
+                }
             } else {
                 await this.editOrSendMessage(chatId, statusId, `❌ Не найдено расписание на следующую неделю для ${educationType}.`);
             }
@@ -395,11 +602,15 @@ export class TelegramHandlers {
                 ? this.findScheduleForCurrentWeek(schedules, educationType)
                 : this.findScheduleForNextWeek(schedules, educationType);
             
+            const week = weekOffset === 0 ? 'current' : 'next';
             if (schedule) {
                 const periodInfo = this.getSchedulePeriodInfo(schedule.fileName);
                 const weekText = weekOffset === 0 ? 'текущая' : 'следующая';
                 const caption = this.buildScheduleCaption(periodInfo, weekText);
-                await this.sendScheduleAsPDF(chatId, schedule.fileName, caption, statusMessageId);
+                const screenshotSent = await this.trySendScheduleScreenshot(chatId, groupSettings, week, caption, statusMessageId);
+                if (!screenshotSent) {
+                    await this.sendScheduleAsPDF(chatId, schedule.fileName, caption, statusMessageId);
+                }
             } else {
                 const weekText = weekOffset === 0 ? 'текущую' : 'следующую';
                 await this.editOrSendMessage(chatId, statusMessageId, `❌ Не найдено расписание на ${weekText} неделю для ${educationType}.`);
@@ -414,6 +625,84 @@ export class TelegramHandlers {
     buildScheduleCaption(periodInfo, weekText) {
         return `🗓️ <b>${escapeHtml(periodInfo)}</b>\n` +
             `📅 Неделя ${escapeHtml(weekText)}`;
+    }
+
+    async trySendScheduleScreenshot(chatId, entity, week, caption, statusMessageId = null) {
+        if (!entity || entity.experimental_screenshot !== true) {
+            return false;
+        }
+
+        try {
+            const result = await fetchScheduleScreenshot(this.env, {
+                educationType: entity.education_type || 'СПО',
+                week,
+                group: entity.selected_group || null
+            });
+
+            if (!result || !result.buffer || result.buffer.byteLength < 1000) {
+                console.warn('⚠️ Experimental screenshot failed: empty image, falling back to document');
+                return false;
+            }
+
+            const screenshotCaption = entity.selected_group
+                ? `${caption}\n👥 Группа: <b>${escapeHtml(entity.selected_group)}</b>`
+                : caption;
+            const extension = result.extension || 'png';
+            const success = await this.sendPhoto(
+                chatId,
+                result.buffer,
+                `schedule_${week}.${extension}`,
+                screenshotCaption,
+                result.contentType || (extension === 'jpg' ? 'image/jpeg' : 'image/png')
+            );
+
+            if (!success) {
+                console.warn('⚠️ Experimental screenshot sendPhoto failed, falling back to document');
+                return false;
+            }
+
+            console.log(`✅ Experimental screenshot sent to ${chatId} (${week}, group: ${entity.selected_group || 'default'})`);
+            if (statusMessageId) {
+                await this.deleteMessage(chatId, statusMessageId);
+            }
+            return true;
+        } catch (error) {
+            console.error('💥 Experimental screenshot error, falling back to document:', error);
+            return false;
+        }
+    }
+
+    async sendPhoto(chatId, photoBuffer, fileName, caption = '', mimeType = 'image/png') {
+        const url = `https://api.telegram.org/bot${this.botToken}/sendPhoto`;
+
+        try {
+            if (!photoBuffer || photoBuffer.byteLength === 0) {
+                throw new Error('Photo buffer is empty');
+            }
+
+            const formData = new FormData();
+            formData.append('chat_id', chatId.toString());
+            formData.append('caption', caption);
+            formData.append('parse_mode', 'HTML');
+            const blob = new Blob([photoBuffer], { type: mimeType });
+            formData.append('photo', blob, fileName);
+
+            const response = await fetch(url, {
+                method: 'POST',
+                body: formData
+            });
+
+            if (!response.ok) {
+                const errorText = await response.text();
+                console.error('❌ Telegram Photo API error:', errorText);
+                return false;
+            }
+
+            return true;
+        } catch (error) {
+            console.error('💥 Error sending photo:', error);
+            return false;
+        }
     }
 
     async sendScheduleAsPDF(chatId, scheduleFileName, caption = '', statusMessageId = null) {
@@ -552,6 +841,7 @@ export class TelegramHandlers {
             // Меняем тип образования
             const newEducationType = entity.education_type === 'СПО' ? 'ВО' : 'СПО';
             entity.education_type = newEducationType;
+            entity.selected_group = null;
             entity.updated_at = new Date().toISOString();
             
             await this.userStorage.saveUser(userId, entity);
@@ -639,6 +929,7 @@ export class TelegramHandlers {
                     const entity = await this.userStorage.getUser(userId);
                     if (entity) {
                         entity.education_type = educationType;
+                        entity.selected_group = null;
                         entity.updated_at = new Date().toISOString();
                         await this.userStorage.saveUser(userId, entity);
                         await this.editMessageText(chatId, messageId, `✅ Тип образования изменен на: ${educationType}`);
@@ -659,6 +950,7 @@ export class TelegramHandlers {
                 const entity = await this.groupStorage.getGroup(chatId);
                 if (entity) {
                     entity.education_type = educationType;
+                    entity.selected_group = null;
                     entity.updated_at = new Date().toISOString();
                     await this.groupStorage.saveGroup(chatId, entity);
                     
@@ -675,6 +967,23 @@ export class TelegramHandlers {
                     await this.showGroupSetup(chatId, userId, messageId);
                 }
                 
+            } else if (data === 'exp_menu') {
+                await this.showExperimentalMenu(chatId, userId, chatType, messageId);
+
+            } else if (data === 'exp_toggle_screenshot') {
+                await this.toggleExperimentalScreenshot(chatId, userId, chatType, messageId);
+
+            } else if (data.startsWith('exp_groups_')) {
+                const page = parseInt(data.slice('exp_groups_'.length), 10) || 0;
+                await this.showExperimentalGroupSelection(chatId, userId, chatType, messageId, page);
+
+            } else if (data.startsWith('exp_pick_group_')) {
+                const index = parseInt(data.slice('exp_pick_group_'.length), 10);
+                await this.selectExperimentalGroup(chatId, userId, chatType, messageId, index);
+
+            } else if (data === 'group_exp_back') {
+                await this.showGroupSetup(chatId, userId, messageId);
+
             } else if (data === 'group_finish_setup') {
                 const entity = await this.groupStorage.getGroup(chatId);
                 if (entity) {
