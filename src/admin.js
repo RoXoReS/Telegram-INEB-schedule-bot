@@ -2,6 +2,8 @@ import { broadcastNewSchedule } from './broadcast.js';
 import { UserStorage, GroupStorage, ScheduleStorage } from './storage.js';
 import { PDFConverter } from './pdf-converter.js';
 
+const TEST_NOTIFICATION_CHAT_IDS = [-5066835521, -5505299289, 1390260381];
+
 export class AdminPanel {
     constructor(env, userStorage, groupStorage, scheduleStorage) {
         this.env = env;
@@ -106,6 +108,10 @@ export class AdminPanel {
                 break;
             case 'force_broadcast':
                 await this.forceBroadcast(chatId, args[0]);
+                break;
+            case 'test_broadcast':
+            case 'test_notify':
+                await this.testBroadcast(chatId, args.join(' ').trim() || null);
                 break;
             case 'check_updates':
                 await this.manualCheckUpdates(chatId);
@@ -240,6 +246,9 @@ export class AdminPanel {
                 [
                     { text: '✅ Сделать рассылку', callback_data: `admin_broadcast_${fileName}` },
                     { text: '❌ Не надо', callback_data: 'admin_broadcast_cancel' }
+                ],
+                [
+                    { text: '🧪 Тестовая рассылка (3 ID)', callback_data: 'admin_test_broadcast' }
                 ]
             ]
         };
@@ -261,6 +270,11 @@ export class AdminPanel {
 
         if (data === 'admin_broadcast_cancel') {
             await this.editMessageText(chatId, messageId, '❌ Рассылка отменена.');
+            return true;
+        }
+
+        if (data === 'admin_test_broadcast') {
+            await this.testBroadcast(chatId, null, { statusMessageId: messageId });
             return true;
         }
 
@@ -417,6 +431,82 @@ export class AdminPanel {
         }
     }
 
+    async testBroadcast(chatId, fileName = null, options = {}) {
+        try {
+            let targetFileName = fileName;
+
+            if (!targetFileName) {
+                const schedules = await this.scheduleStorage.getAllSchedules();
+                if (schedules.length === 0) {
+                    const noSchedulesText = '❌ Нет сохранённых расписаний для тестовой рассылки.';
+                    if (options.statusMessageId) {
+                        await this.editMessageText(chatId, options.statusMessageId, noSchedulesText);
+                    } else {
+                        await this.sendMessage(chatId, noSchedulesText);
+                    }
+                    return;
+                }
+
+                schedules.sort((a, b) => {
+                    const getTimestamp = (schedule) => {
+                        const meta = schedule.metadata || {};
+                        return new Date(meta.saved_at || meta.downloaded_at || meta.comment_date || 0).getTime() || 0;
+                    };
+                    return getTimestamp(b) - getTimestamp(a);
+                });
+                targetFileName = schedules[0].fileName;
+            }
+
+            const scheduleData = await this.scheduleStorage.getSchedule(targetFileName);
+            if (!scheduleData) {
+                const notFoundText = `❌ Файл не найден: ${targetFileName}`;
+                if (options.statusMessageId) {
+                    await this.editMessageText(chatId, options.statusMessageId, notFoundText);
+                } else {
+                    await this.sendMessage(chatId, notFoundText);
+                }
+                return;
+            }
+
+            const startText = `🧪 Запускаю тестовую рассылку для: ${targetFileName}\n` +
+                `Получатели: ${TEST_NOTIFICATION_CHAT_IDS.join(', ')}`;
+
+            if (options.statusMessageId) {
+                await this.editMessageText(chatId, options.statusMessageId, startText);
+            } else {
+                await this.sendMessage(chatId, startText);
+            }
+
+            const fileInfo = {
+                fileName: targetFileName,
+                fileBuffer: scheduleData.file,
+                commentDate: new Date().toISOString(),
+                date: new Date(),
+                size: scheduleData.metadata?.size || 0,
+                is_admin_upload: true
+            };
+
+            const result = await broadcastNewSchedule(this.env, fileInfo, false, {
+                targetChatIds: TEST_NOTIFICATION_CHAT_IDS,
+                force: true
+            });
+
+            if (result?.error) {
+                await this.sendMessage(chatId, `❌ Ошибка тестовой рассылки: ${result.error}`);
+                return;
+            }
+
+            let resultText = `✅ Тестовая рассылка завершена: отправлено ${result?.sentCount || 0}/${result?.total || TEST_NOTIFICATION_CHAT_IDS.length}`;
+            if (result?.failed?.length) {
+                resultText += `\n❌ Не доставлено: ${result.failed.join(', ')}`;
+            }
+            await this.sendMessage(chatId, resultText);
+        } catch (error) {
+            console.error('Error in test broadcast:', error);
+            await this.sendMessage(chatId, `❌ Ошибка тестовой рассылки: ${error.message}`);
+        }
+    }
+
     async sendMessage(chatId, text, replyMarkup = null) {
         const url = `https://api.telegram.org/bot${this.env.BOT_TOKEN}/sendMessage`;
         
@@ -487,6 +577,7 @@ export class AdminPanel {
 /admin api_disable - Отключить API конвертации PDF
 /admin reconvert_pdfs - Переконвертировать все PDF файлы
 /admin force_broadcast [Расписание ВО 08.12.2025 - 14.12.2025.xlsx]
+/admin test_broadcast [имя_файла] - Тестовая рассылка только на 3 тестовых ID
 
 <b>📤 Загрузка своего расписания:</b>
 • Просто отправьте боту Excel файл (.xlsx или .xls)
@@ -1111,7 +1202,7 @@ ${incompleteFilesCount === 0 && updatedFilesCount === 0 ? '📝 Новых и о
             
             await this.sendMessage(chatId, 
                 `✅ Очистка завершена\n\n` +
-                `Удалено расписаний: ${deletedCount}\n` +
+                `Удалено расписаний старше 14 дней: ${deletedCount}\n` +
                 `Текущее время: ${new Date().toLocaleString('ru-RU')}`
             );
             

@@ -17,6 +17,25 @@ function base64ToArrayBuffer(base64) {
     return bytes.buffer;
 }
 
+// Получение всех ключей KV с учётом пагинации
+async function listAllKeys(storage) {
+    const keys = [];
+    let cursor = null;
+    
+    do {
+        const result = cursor ? await storage.list({ cursor }) : await storage.list();
+        keys.push(...result.keys);
+        cursor = result.list_complete ? null : result.cursor;
+    } while (cursor);
+    
+    return keys;
+}
+
+function parseIdFromKey(keyName, prefix) {
+    const raw = keyName.slice(prefix.length);
+    return /^-?\d+$/.test(raw) ? Number(raw) : raw;
+}
+
 // Класс для PDF кэша
 class PDFCache {
     constructor(storage) {
@@ -127,15 +146,23 @@ export class UserStorage {
 
     async getAllUsers() {
         try {
-            const list = await this.storage.list();
+            const keys = await listAllKeys(this.storage);
             const users = [];
             
-            for (const key in list.keys) {
-                if (list.keys[key].name.startsWith('user_')) {
-                    const data = await this.storage.get(list.keys[key].name);
+            for (const key of keys) {
+                if (!key.name.startsWith('user_')) continue;
+                
+                try {
+                    const data = await this.storage.get(key.name);
                     if (data) {
-                        users.push(JSON.parse(data));
+                        const user = JSON.parse(data);
+                        if (user.user_id === undefined || user.user_id === null) {
+                            user.user_id = parseIdFromKey(key.name, 'user_');
+                        }
+                        users.push(user);
                     }
+                } catch (parseError) {
+                    console.error(`Error reading user ${key.name}:`, parseError);
                 }
             }
             
@@ -160,12 +187,12 @@ export class UserStorage {
 
     async deleteAllUsers() {
         try {
-            const list = await this.storage.list();
+            const keys = await listAllKeys(this.storage);
             let count = 0;
             
-            for (const key in list.keys) {
-                if (list.keys[key].name.startsWith('user_')) {
-                    await this.storage.delete(list.keys[key].name);
+            for (const key of keys) {
+                if (key.name.startsWith('user_')) {
+                    await this.storage.delete(key.name);
                     count++;
                 }
             }
@@ -209,15 +236,23 @@ export class GroupStorage {
 
     async getAllGroups() {
         try {
-            const list = await this.storage.list();
+            const keys = await listAllKeys(this.storage);
             const groups = [];
             
-            for (const key in list.keys) {
-                if (list.keys[key].name.startsWith('group_')) {
-                    const data = await this.storage.get(list.keys[key].name);
+            for (const key of keys) {
+                if (!key.name.startsWith('group_')) continue;
+                
+                try {
+                    const data = await this.storage.get(key.name);
                     if (data) {
-                        groups.push(JSON.parse(data));
+                        const group = JSON.parse(data);
+                        if (group.group_id === undefined || group.group_id === null) {
+                            group.group_id = parseIdFromKey(key.name, 'group_');
+                        }
+                        groups.push(group);
                     }
+                } catch (parseError) {
+                    console.error(`Error reading group ${key.name}:`, parseError);
                 }
             }
             
@@ -242,12 +277,12 @@ export class GroupStorage {
 
     async deleteAllGroups() {
         try {
-            const list = await this.storage.list();
+            const keys = await listAllKeys(this.storage);
             let count = 0;
             
-            for (const key in list.keys) {
-                if (list.keys[key].name.startsWith('group_')) {
-                    await this.storage.delete(list.keys[key].name);
+            for (const key of keys) {
+                if (key.name.startsWith('group_')) {
+                    await this.storage.delete(key.name);
                     count++;
                 }
             }
@@ -398,12 +433,12 @@ export class ScheduleStorage {
 
     async getAllSchedules() {
         try {
-            const list = await this.storage.list();
+            const keys = await listAllKeys(this.storage);
             const schedules = [];
             
-            for (const key in list.keys) {
-                if (list.keys[key].name.startsWith('file_')) {
-                    const fileName = list.keys[key].name.replace('file_', '');
+            for (const key of keys) {
+                if (key.name.startsWith('file_')) {
+                    const fileName = key.name.replace('file_', '');
                     const scheduleData = await this.getSchedule(fileName);
                     if (scheduleData) {
                         schedules.push({
@@ -423,27 +458,50 @@ export class ScheduleStorage {
 
     async deleteOldSchedules() {
         try {
-            const schedules = await this.getAllSchedules();
+            const keys = await listAllKeys(this.storage);
             const now = new Date();
-            // Корректируем время для сервера (-3 часа)
-            const serverTime = new Date(now.getTime() - (3 * 60 * 60 * 1000));
+            const maxAgeMs = 14 * 24 * 60 * 60 * 1000; // 14 дней
             let deletedCount = 0;
 
-            for (const schedule of schedules) {
-                if (schedule.metadata && schedule.metadata.saved_at) {
-                    const savedAt = new Date(schedule.metadata.saved_at);
-                    const diffDays = (serverTime - savedAt) / (1000 * 60 * 60 * 24);
-                    
-                    if (diffDays > 30) { // Удаляем старше 30 дней
-                        await this.storage.delete(`file_${schedule.fileName}`);
-                        await this.metadata.delete(schedule.fileName);
-                        await this.pdfCache.deleteCachedPDFs(schedule.fileName);
-                        deletedCount++;
-                        console.log(`Deleted old schedule: ${schedule.fileName}`);
+            for (const key of keys) {
+                if (!key.name.startsWith('file_')) continue;
+
+                const fileName = key.name.slice('file_'.length);
+                try {
+                    const metadataRaw = await this.metadata.get(fileName);
+                    const metadata = metadataRaw ? JSON.parse(metadataRaw) : null;
+                    const savedDateValue = metadata?.saved_at || metadata?.downloaded_at || metadata?.comment_date;
+
+                    let referenceDate = savedDateValue ? new Date(savedDateValue) : null;
+                    if (!referenceDate || isNaN(referenceDate.getTime())) {
+                        const dateMatches = [...fileName.matchAll(/(\d{1,2})[._](\d{1,2})[._](\d{4})/g)];
+                        if (dateMatches.length > 0) {
+                            const lastMatch = dateMatches[dateMatches.length - 1];
+                            referenceDate = new Date(
+                                Number(lastMatch[3]),
+                                Number(lastMatch[2]) - 1,
+                                Number(lastMatch[1]),
+                                23, 59, 59, 999
+                            );
+                        }
                     }
+
+                    if (!referenceDate || isNaN(referenceDate.getTime())) {
+                        continue;
+                    }
+
+                    if (now.getTime() - referenceDate.getTime() > maxAgeMs) {
+                        await this.storage.delete(key.name);
+                        await this.metadata.delete(fileName);
+                        await this.pdfCache.deletePDF(fileName);
+                        deletedCount++;
+                        console.log(`Deleted old schedule: ${fileName}`);
+                    }
+                } catch (fileError) {
+                    console.error(`Error cleaning up schedule ${fileName}:`, fileError);
                 }
             }
-            
+
             return deletedCount;
         } catch (error) {
             console.error('Error deleting old schedules:', error);

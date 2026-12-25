@@ -177,7 +177,11 @@ async function handleTelegramUpdate(request, env, ctx) {
             const data = update.callback_query.data;
             
             // Проверяем админские callback'и
-            if (data.startsWith('admin_broadcast_') || data === 'admin_broadcast_cancel') {
+            if (
+                data.startsWith('admin_broadcast_') ||
+                data === 'admin_test_broadcast' ||
+                data === 'admin_broadcast_cancel'
+            ) {
                 const userId = update.callback_query.from.id;
                 const chatId = update.callback_query.message.chat.id;
                 const messageId = update.callback_query.message.message_id;
@@ -495,11 +499,26 @@ async function startupTasks(env) {
     }
 }
 
+async function cleanupOldSchedules(env) {
+    try {
+        const scheduleStorage = new ScheduleStorage(env);
+        const deletedCount = await scheduleStorage.deleteOldSchedules();
+        if (deletedCount > 0) {
+            console.log(`🗑️ Deleted ${deletedCount} old schedule files (older than 14 days)`);
+        }
+    } catch (error) {
+        console.error('Error cleaning up old schedules:', error);
+    }
+}
+
 async function handleScheduled(event, env, ctx) {
     console.log('⏰ Scheduled check triggered');
     
     // Проверяем обновления каждые 10 минут
     ctx.waitUntil(checkForUpdates(env));
+    
+    // Удаляем файлы расписаний старше 14 дней
+    ctx.waitUntil(cleanupOldSchedules(env));
     
     // Сбрасываем rate limit каждые 5 минут
     if (rateLimiter) {

@@ -726,8 +726,9 @@ export class TelegramHandlers {
 
     async toggleAutoUpdatesCallback(chatId, userId, chatType) {
         try {
+            let entity = null;
             if (chatType === 'private') {
-                const entity = await this.userStorage.getUser(userId);
+                entity = await this.userStorage.getUser(userId);
                 if (entity) {
                     entity.auto_updates = !entity.auto_updates;
                     await this.userStorage.saveUser(userId, entity);

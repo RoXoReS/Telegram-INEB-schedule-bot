@@ -1,7 +1,12 @@
 import { UserStorage, GroupStorage, ScheduleStorage } from './storage.js';
-import { PDFConverter } from './pdf-converter.js';
 import { getScheduleType, shouldNotifyForFile } from './schedule-utils.js';
-import { parseEducationType, formatDateForDisplay } from './utils.js';
+import { parseEducationType } from './utils.js';
+
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+const MAX_SEND_ATTEMPTS = 4;
+const BROADCAST_BATCH_SIZE = 10;
+const BROADCAST_BATCH_DELAY_MS = 1000;
+const normalizeEducationType = (value) => String(value || 'СПО').trim().toUpperCase();
 
 // Создаем упрощенный Telegram отправитель
 class SimpleTelegramSender {
@@ -40,48 +45,73 @@ class SimpleTelegramSender {
     async sendDocument(chatId, documentBuffer, fileName, caption = '') {
         const url = `https://api.telegram.org/bot${this.botToken}/sendDocument`;
         
-        try {
-            if (!documentBuffer || documentBuffer.byteLength === 0) {
-                throw new Error('Document buffer is empty');
-            }
-
-            const formData = new FormData();
-            formData.append('chat_id', chatId.toString());
-            formData.append('caption', caption);
-            formData.append('parse_mode', 'HTML');
-            
-            let mimeType = 'application/octet-stream';
-            if (fileName.toLowerCase().endsWith('.pdf')) {
-                mimeType = 'application/pdf';
-            } else if (fileName.toLowerCase().endsWith('.xlsx')) {
-                mimeType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
-            } else if (fileName.toLowerCase().endsWith('.xls')) {
-                mimeType = 'application/vnd.ms-excel';
-            }
-            
-            console.log(`📎 Preparing document: ${fileName}, type: ${mimeType}, size: ${documentBuffer.byteLength} bytes`);
-            
-            const blob = new Blob([documentBuffer], { type: mimeType });
-            formData.append('document', blob, fileName);
-            
-            const response = await fetch(url, {
-                method: 'POST',
-                body: formData
-            });
-            
-            if (!response.ok) {
-                const errorText = await response.text();
-                console.error('❌ Telegram Document API error:', errorText);
-                return false;
-            }
-            
-            console.log('✅ Document sent successfully via Telegram');
-            return true;
-            
-        } catch (error) {
-            console.error('💥 Error sending document:', error);
+        if (!documentBuffer || documentBuffer.byteLength === 0) {
+            console.error(`Cannot send empty document to ${chatId}: ${fileName}`);
             return false;
         }
+
+        let mimeType = 'application/octet-stream';
+        if (fileName.toLowerCase().endsWith('.pdf')) {
+            mimeType = 'application/pdf';
+        } else if (fileName.toLowerCase().endsWith('.xlsx')) {
+            mimeType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+        } else if (fileName.toLowerCase().endsWith('.xls')) {
+            mimeType = 'application/vnd.ms-excel';
+        }
+
+        for (let attempt = 1; attempt <= MAX_SEND_ATTEMPTS; attempt++) {
+            try {
+                const formData = new FormData();
+                formData.append('chat_id', chatId.toString());
+                formData.append('caption', caption);
+                formData.append('parse_mode', 'HTML');
+                
+                const blob = new Blob([documentBuffer], { type: mimeType });
+                formData.append('document', blob, fileName);
+                
+                const response = await fetch(url, {
+                    method: 'POST',
+                    body: formData
+                });
+                
+                if (response.ok) {
+                    console.log('✅ Document sent successfully via Telegram');
+                    return true;
+                }
+                
+                const errorText = await response.text();
+                console.error(`❌ Telegram Document API error for ${chatId}:`, errorText);
+                
+                const retryable = response.status === 429 || response.status >= 500;
+                if (!retryable || attempt === MAX_SEND_ATTEMPTS) {
+                    return false;
+                }
+                
+                let delayMs = Math.min(1000 * attempt, 5000);
+                if (response.status === 429) {
+                    try {
+                        const errorData = JSON.parse(errorText);
+                        const retryAfter = errorData?.parameters?.retry_after;
+                        if (typeof retryAfter === 'number' && retryAfter > 0) {
+                            delayMs = Math.min(retryAfter * 1000, 30000);
+                        }
+                    } catch (parseError) {
+                        // Используем задержку по умолчанию
+                    }
+                }
+                
+                console.log(`⏳ Retrying send to ${chatId} in ${delayMs}ms (attempt ${attempt}/${MAX_SEND_ATTEMPTS})`);
+                await sleep(delayMs);
+            } catch (error) {
+                console.error(`💥 Error sending document to ${chatId}:`, error);
+                if (attempt === MAX_SEND_ATTEMPTS) {
+                    return false;
+                }
+                await sleep(1000 * attempt);
+            }
+        }
+
+        return false;
     }
 }
 
@@ -130,36 +160,94 @@ function getSchedulePeriodInfo(fileName) {
     return '📅 <b>Актуальное расписание</b>';
 }
 
-export async function broadcastNewSchedule(env, file, isUpdate = false) {
+export async function broadcastNewSchedule(env, file, isUpdate = false, options = {}) {
     try {
+        const targetChatIds = Array.isArray(options.targetChatIds) ? options.targetChatIds : null;
+        const isTestBroadcast = targetChatIds && targetChatIds.length > 0;
+
         // Проверяем, нужно ли уведомлять о этом файле
-        if (!shouldNotifyForFile(file.fileName, isUpdate)) {
+        if (!options.force && !shouldNotifyForFile(file.fileName, isUpdate)) {
             console.log(`❌ Не уведомляем о файле: ${file.fileName}, isUpdate: ${isUpdate}`);
-            return;
+            return { sentCount: 0, total: 0, failed: [], skipped: true };
         }
         
         const userStorage = new UserStorage(env);
         const groupStorage = new GroupStorage(env);
         const scheduleStorage = new ScheduleStorage(env);
-        const pdfConverter = new PDFConverter(env.ZAMZAR_API_KEY);
         const telegramSender = new SimpleTelegramSender(env.BOT_TOKEN);
         
         const educationType = parseEducationType(file.fileName);
         if (!educationType) {
             console.log(`Cannot determine education type for: ${file.fileName}`);
-            return;
+            return { sentCount: 0, total: 0, failed: [], error: `Не удалось определить тип образования из файла: ${file.fileName}` };
         }
 
-        console.log(`📨 Broadcasting schedule: ${file.fileName}, type: ${educationType}, isUpdate: ${isUpdate}`);
+        console.log(`📨 Broadcasting schedule: ${file.fileName}, type: ${educationType}, isUpdate: ${isUpdate}${isTestBroadcast ? ', TEST MODE' : ''}`);
 
-        const autoUpdateUsers = await userStorage.getUsersWithAutoUpdates();
-        const autoUpdateGroups = await groupStorage.getGroupsWithAutoUpdates();
+        const recipients = [];
+        const seenRecipients = new Set();
 
-        console.log(`Found ${autoUpdateUsers.length} users and ${autoUpdateGroups.length} groups with auto-updates`);
+        if (isTestBroadcast) {
+            for (const rawChatId of targetChatIds) {
+                if (rawChatId === undefined || rawChatId === null) continue;
+                
+                const chatId = typeof rawChatId === 'number' ? rawChatId : String(rawChatId);
+                const isGroup = (typeof chatId === 'number' && chatId < 0) ||
+                    (typeof chatId === 'string' && chatId.startsWith('-'));
+                const kind = isGroup ? 'group' : 'user';
+                const recipientKey = `${kind}:${chatId}`;
+                if (seenRecipients.has(recipientKey)) continue;
+                seenRecipients.add(recipientKey);
+                recipients.push({ chatId, kind });
+            }
+        } else {
+            const allUsers = await userStorage.getAllUsers();
+            const allGroups = await groupStorage.getAllGroups();
 
-        if (autoUpdateUsers.length === 0 && autoUpdateGroups.length === 0) {
+            for (const user of allUsers) {
+                if (user.auto_updates !== true) continue;
+                if (normalizeEducationType(user.education_type) !== educationType) continue;
+                
+                const chatId = user.user_id ?? user.id;
+                if (chatId === undefined || chatId === null) {
+                    console.warn('⚠️ Skipping user without id:', user);
+                    continue;
+                }
+                
+                const recipientKey = `user:${chatId}`;
+                if (seenRecipients.has(recipientKey)) continue;
+                seenRecipients.add(recipientKey);
+                recipients.push({ chatId, kind: 'user' });
+            }
+
+            for (const group of allGroups) {
+                if (group.auto_updates !== true) continue;
+                if (normalizeEducationType(group.education_type) !== educationType) continue;
+                
+                const chatId = group.group_id ?? group.id;
+                if (chatId === undefined || chatId === null) {
+                    console.warn('⚠️ Skipping group without id:', group);
+                    continue;
+                }
+                
+                const recipientKey = `group:${chatId}`;
+                if (seenRecipients.has(recipientKey)) continue;
+                seenRecipients.add(recipientKey);
+                recipients.push({ chatId, kind: 'group' });
+            }
+        }
+
+        const userRecipientsCount = recipients.filter(recipient => recipient.kind === 'user').length;
+        const groupRecipientsCount = recipients.length - userRecipientsCount;
+        if (isTestBroadcast) {
+            console.log(`🧪 Test broadcast recipients: ${userRecipientsCount} users, ${groupRecipientsCount} groups`);
+        } else {
+            console.log(`Found ${userRecipientsCount} users and ${groupRecipientsCount} groups with auto-updates for ${educationType}`);
+        }
+
+        if (recipients.length === 0) {
             console.log('No recipients found for broadcast');
-            return;
+            return { sentCount: 0, total: 0, failed: [] };
         }
 
         // Определяем тип расписания (текущая или следующая неделя)
@@ -174,103 +262,112 @@ export async function broadcastNewSchedule(env, file, isUpdate = false) {
         } else if (scheduleType === 'current' && isUpdate) {
             // Обновление расписания на текущую неделю
             broadcastMessage = `🔄 <b>Обновлено расписание на текущую неделю!</b>\n${periodInfo}`;
+        } else if (options.force) {
+            if (scheduleType === 'current' || scheduleType === 'both') {
+                broadcastMessage = `🔄 <b>Обновлено расписание на текущую неделю!</b>\n${periodInfo}`;
+            } else {
+                broadcastMessage = `📅 <b>Появилось расписание на следующую неделю!</b>\n${periodInfo}`;
+            }
         } else {
             // Не должно доходить сюда благодаря shouldNotifyForFile
             console.log(`❌ Неправильный тип уведомления: scheduleType=${scheduleType}, isUpdate=${isUpdate}`);
-            return;
+            return { sentCount: 0, total: 0, failed: [], skipped: true };
         }
 
         broadcastMessage += `\n\n🎓 <b>Тип образования:</b> ${educationType}`;
         broadcastMessage += `\n📋 <b>Файл:</b> ${file.fileName}`;
         broadcastMessage += `\n\n<i>Бот автоматически проверяет обновления каждые 10 минут!</i>`;
 
-        let sentCount = 0;
+        // Загружаем файл один раз для всех получателей
+        const cachedPdf = await scheduleStorage.pdfCache.getPDF(file.fileName);
+        const pdfBuffer = cachedPdf && cachedPdf.byteLength > 5 * 1024 ? cachedPdf : null;
+        const pdfFileName = pdfBuffer
+            ? file.fileName.replace(/\.xlsx$/i, '.pdf').replace(/\.xls$/i, '.pdf')
+            : null;
 
-        // Функция для отправки расписания
+        let excelBufferPromise = null;
+        const getExcelBuffer = () => {
+            if (!excelBufferPromise) {
+                excelBufferPromise = scheduleStorage.getSchedule(file.fileName)
+                    .then(scheduleData => scheduleData && scheduleData.file ? scheduleData.file : null)
+                    .catch(error => {
+                        console.error(`💥 Error loading Excel file ${file.fileName}:`, error);
+                        return null;
+                    });
+            }
+            return excelBufferPromise;
+        };
+
+        if (!pdfBuffer) {
+            const excelBuffer = await getExcelBuffer();
+            if (!excelBuffer) {
+                console.error(`❌ Schedule file not found in storage: ${file.fileName}`);
+                return { sentCount: 0, total: recipients.length, failed: recipients.map(r => `${r.kind}_${r.chatId}`), error: `Файл не найден в хранилище: ${file.fileName}` };
+            }
+        }
+
         const sendSchedule = async (chatId) => {
             try {
-                // Пробуем отправить PDF
-                const pdfBuffer = await scheduleStorage.pdfCache.getPDF(file.fileName);
-                
-                if (pdfBuffer && pdfBuffer.byteLength > 5 * 1024) { // Проверяем размер >5KB
-                    const pdfFileName = file.fileName.replace('.xlsx', '.pdf').replace('.xls', '.pdf');
-                    const success = await telegramSender.sendDocument(
-                        chatId, 
-                        pdfBuffer, 
-                        pdfFileName,
-                        broadcastMessage
-                    );
-                    
+                if (pdfBuffer) {
+                    const success = await telegramSender.sendDocument(chatId, pdfBuffer, pdfFileName, broadcastMessage);
                     if (success) {
                         console.log(`✅ PDF sent to ${chatId}: ${file.fileName}`);
                         return true;
                     }
+                    console.warn(`⚠️ PDF send failed for ${chatId}, falling back to Excel: ${file.fileName}`);
                 }
-                
-                // Если PDF не удалось, отправляем Excel
-                const scheduleData = await scheduleStorage.getSchedule(file.fileName);
-                if (scheduleData && scheduleData.file) {
-                    const success = await telegramSender.sendDocument(
-                        chatId, 
-                        scheduleData.file, 
-                        file.fileName,
-                        broadcastMessage
-                    );
-                    
+
+                const excelBuffer = await getExcelBuffer();
+                if (excelBuffer) {
+                    const success = await telegramSender.sendDocument(chatId, excelBuffer, file.fileName, broadcastMessage);
                     if (success) {
                         console.log(`✅ Excel sent to ${chatId}: ${file.fileName}`);
                         return true;
                     }
                 }
-                
+
                 console.log(`❌ Failed to send schedule to ${chatId}: ${file.fileName}`);
                 return false;
-                
             } catch (error) {
                 console.error(`💥 Error sending to ${chatId}:`, error);
                 return false;
             }
         };
 
-        // Рассылка пользователям
-        for (const userId of autoUpdateUsers) {
-            try {
-                const user = await userStorage.getUser(userId);
-                if (user && user.education_type === educationType) {
-                    const success = await sendSchedule(userId);
-                    if (success) {
-                        sentCount++;
-                    }
-                    
-                    // Задержка 3 секунды между рассылками чтобы избежать лимитов
-                    await new Promise(resolve => setTimeout(resolve, 3000));
+        let sentCount = 0;
+        const failedRecipients = [];
+
+        // Отправляем пачками, чтобы не упереться в лимиты Telegram и таймаут воркера
+        for (let i = 0; i < recipients.length; i += BROADCAST_BATCH_SIZE) {
+            const batch = recipients.slice(i, i + BROADCAST_BATCH_SIZE);
+            const results = await Promise.all(batch.map(async (recipient) => ({
+                ...recipient,
+                success: await sendSchedule(recipient.chatId)
+            })));
+
+            for (const result of results) {
+                if (result.success) {
+                    sentCount++;
+                } else {
+                    failedRecipients.push(result);
                 }
-            } catch (userError) {
-                console.error(`Error sending to user ${userId}:`, userError);
+            }
+
+            if (i + BROADCAST_BATCH_SIZE < recipients.length) {
+                await sleep(BROADCAST_BATCH_DELAY_MS);
             }
         }
 
-        // Рассылка группам
-        for (const groupId of autoUpdateGroups) {
-            try {
-                const group = await groupStorage.getGroup(groupId);
-                if (group && group.education_type === educationType) {
-                    const success = await sendSchedule(groupId);
-                    if (success) {
-                        sentCount++;
-                    }
-                    
-                    // Задержка 3 секунды между рассылками
-                    await new Promise(resolve => setTimeout(resolve, 3000));
-                }
-            } catch (groupError) {
-                console.error(`Error sending to group ${groupId}:`, groupError);
-            }
+        console.log(`📨 Notifications sent: ${sentCount}/${recipients.length} (type: ${scheduleType === 'next' ? 'new_next_week' : 'update_current_week'})`);
+        const failedList = failedRecipients.map(r => `${r.kind}_${r.chatId}`);
+        if (failedList.length > 0) {
+            console.error(`❌ Failed to notify ${failedList.length} recipients: ${failedList.join(', ')}`);
         }
-
-        console.log(`📨 Notifications sent: ${sentCount} (type: ${scheduleType === 'next' ? 'new_next_week' : 'update_current_week'})`);
+        
+        return { sentCount, total: recipients.length, failed: failedList };
         
     } catch (error) {
         console.error('Error broadcasting new schedule:', error);
+        return { sentCount: 0, total: 0, failed: [], error: error.message };
     }
 }
