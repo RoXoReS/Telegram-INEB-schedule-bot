@@ -280,6 +280,7 @@ async function handleTelegramUpdate(request, env, ctx) {
             const data = update.callback_query.data;
             const userId = update.callback_query.from.id;
             const chatType = update.callback_query.message.chat.type;
+            const callbackQueryId = update.callback_query.id;
 
             // Для callback-запросов проверяем как команду бота
             const limitCheck = rateLimiter.check(chatId, userId, 'callback_query', chatType);
@@ -294,7 +295,7 @@ async function handleTelegramUpdate(request, env, ctx) {
                 return new Response('OK', { status: 200 });
             }
             
-            await handlers.handleCallbackQuery(chatId, messageId, data, userId, chatType);
+            await handlers.handleCallbackQuery(chatId, messageId, data, userId, chatType, callbackQueryId);
         }
 
         return new Response('OK', { status: 200 });

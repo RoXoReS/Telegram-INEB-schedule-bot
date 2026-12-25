@@ -1,6 +1,10 @@
 import { parseEducationType, getWeekStart, getWeekEnd, escapeHtml } from './utils.js';
 import { fetchScheduleGroups, fetchScheduleScreenshots, getScheduleCacheVersion } from './screenshot.js';
 import { sendTelegramPhotoAlbum } from './telegram-media.js';
+import {
+    SCHEDULE_PHOTO_CALLBACK_PREFIX,
+    parseSchedulePhotoCallbackData
+} from './schedule-photo-callback.js';
 import { 
     getScheduleType, 
     extractDatesFromFileName, 
@@ -628,6 +632,81 @@ export class TelegramHandlers {
             `📅 Неделя ${escapeHtml(weekText)}`;
     }
 
+    async sendScheduleScreenshotImages(chatId, screenshots, { week, group = null, caption = '' }) {
+        if (
+            !Array.isArray(screenshots) ||
+            screenshots.length === 0 ||
+            screenshots.some(image => !image?.buffer || image.buffer.byteLength < 1000)
+        ) {
+            console.warn('⚠️ Experimental screenshot failed: incomplete image set, falling back to document');
+            return false;
+        }
+
+        const totalParts = screenshots.length;
+        const groupCaption = group
+            ? `\n👥 Группа: <b>${escapeHtml(group)}</b>`
+            : '';
+
+        if (totalParts === 1) {
+            const image = screenshots[0];
+            const extension = image.extension || 'png';
+            const success = await this.sendPhoto(
+                chatId,
+                image.buffer,
+                `schedule_${week}.${extension}`,
+                `${caption}${groupCaption}`,
+                image.contentType || (extension === 'jpg' ? 'image/jpeg' : 'image/png')
+            );
+            if (!success) {
+                console.warn('⚠️ Experimental screenshot sendPhoto failed, falling back to document');
+                return false;
+            }
+        } else {
+            const photos = screenshots.map((image, index) => {
+                const partNumber = index + 1;
+                const extension = image.extension || 'png';
+                return {
+                    buffer: image.buffer,
+                    contentType: image.contentType || (extension === 'jpg' ? 'image/jpeg' : 'image/png'),
+                    fileName: `schedule_${week}_part${partNumber}.${extension}`,
+                    caption: partNumber === 1 ? `${caption}${groupCaption}` : ''
+                };
+            });
+            const success = await this.sendPhotoAlbum(chatId, photos);
+            if (!success) {
+                console.warn('⚠️ Experimental screenshot sendMediaGroup failed, falling back to document');
+                return false;
+            }
+        }
+
+        console.log(`✅ Experimental screenshot sent to ${chatId} (${week}, ${totalParts} part(s), group: ${group || 'default'})`);
+        return true;
+    }
+
+    async fetchAndSendScheduleScreenshots(chatId, { educationType, week, group = null, scheduleVersion = null, caption = '', statusMessageId = null }) {
+        try {
+            const screenshots = await fetchScheduleScreenshots(this.env, {
+                educationType,
+                week,
+                group,
+                scheduleVersion
+            });
+
+            const sent = await this.sendScheduleScreenshotImages(chatId, screenshots, { week, group, caption });
+            if (!sent) {
+                return false;
+            }
+
+            if (statusMessageId) {
+                await this.deleteMessage(chatId, statusMessageId);
+            }
+            return true;
+        } catch (error) {
+            console.error('💥 Experimental screenshot error, falling back to document:', error);
+            return false;
+        }
+    }
+
     async trySendScheduleScreenshot(chatId, entity, week, caption, statusMessageId = null, schedule = null) {
         if (!entity || entity.experimental_screenshot !== true) {
             return false;
@@ -635,64 +714,14 @@ export class TelegramHandlers {
 
         try {
             const scheduleVersion = schedule ? getScheduleCacheVersion(schedule) : null;
-            const screenshots = await fetchScheduleScreenshots(this.env, {
+            return await this.fetchAndSendScheduleScreenshots(chatId, {
                 educationType: entity.education_type || 'СПО',
                 week,
                 group: entity.selected_group || null,
-                scheduleVersion
+                scheduleVersion,
+                caption,
+                statusMessageId
             });
-
-            if (
-                !Array.isArray(screenshots) ||
-                screenshots.length === 0 ||
-                screenshots.some(image => !image?.buffer || image.buffer.byteLength < 1000)
-            ) {
-                console.warn('⚠️ Experimental screenshot failed: incomplete image set, falling back to document');
-                return false;
-            }
-
-            const totalParts = screenshots.length;
-            const groupCaption = entity.selected_group
-                ? `\n👥 Группа: <b>${escapeHtml(entity.selected_group)}</b>`
-                : '';
-
-            if (totalParts === 1) {
-                const image = screenshots[0];
-                const extension = image.extension || 'png';
-                const success = await this.sendPhoto(
-                    chatId,
-                    image.buffer,
-                    `schedule_${week}.${extension}`,
-                    `${caption}${groupCaption}`,
-                    image.contentType || (extension === 'jpg' ? 'image/jpeg' : 'image/png')
-                );
-                if (!success) {
-                    console.warn('⚠️ Experimental screenshot sendPhoto failed, falling back to document');
-                    return false;
-                }
-            } else {
-                const photos = screenshots.map((image, index) => {
-                    const partNumber = index + 1;
-                    const extension = image.extension || 'png';
-                    return {
-                        buffer: image.buffer,
-                        contentType: image.contentType || (extension === 'jpg' ? 'image/jpeg' : 'image/png'),
-                        fileName: `schedule_${week}_part${partNumber}.${extension}`,
-                        caption: partNumber === 1 ? `${caption}${groupCaption}` : ''
-                    };
-                });
-                const success = await this.sendPhotoAlbum(chatId, photos);
-                if (!success) {
-                    console.warn('⚠️ Experimental screenshot sendMediaGroup failed, falling back to document');
-                    return false;
-                }
-            }
-
-            console.log(`✅ Experimental screenshot sent to ${chatId} (${week}, ${totalParts} part(s), group: ${entity.selected_group || 'default'})`);
-            if (statusMessageId) {
-                await this.deleteMessage(chatId, statusMessageId);
-            }
-            return true;
         } catch (error) {
             console.error('💥 Experimental screenshot error, falling back to document:', error);
             return false;
@@ -908,7 +937,7 @@ export class TelegramHandlers {
         }
     }
 
-    async handleCallbackQuery(chatId, messageId, data, userId, chatType = 'private') {
+    async handleCallbackQuery(chatId, messageId, data, userId, chatType = 'private', callbackQueryId = null) {
         try {
             console.log(`Handling callback: ${data} for chat ${chatId}, user ${userId}`);
             
@@ -1027,6 +1056,9 @@ export class TelegramHandlers {
                     );
                 }
                 
+            } else if (data.startsWith(SCHEDULE_PHOTO_CALLBACK_PREFIX)) {
+                await this.handleSchedulePhotoCallback(chatId, data, callbackQueryId);
+
             } else {
                 await this.editMessageText(chatId, messageId, '❌ Неизвестная команда.');
             }
@@ -1034,6 +1066,81 @@ export class TelegramHandlers {
         } catch (error) {
             console.error('Error handling callback query:', error);
             await this.editMessageText(chatId, messageId, '❌ Произошла ошибка.');
+        }
+    }
+
+    async answerCallbackQuery(callbackQueryId, text = '', showAlert = false) {
+        if (!callbackQueryId) return false;
+
+        const url = `https://api.telegram.org/bot${this.botToken}/answerCallbackQuery`;
+        const body = { callback_query_id: callbackQueryId };
+        if (text) body.text = text;
+        if (showAlert) body.show_alert = true;
+
+        try {
+            const response = await fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body)
+            });
+
+            if (!response.ok) {
+                console.error('❌ Telegram answerCallbackQuery error:', await response.text());
+                return false;
+            }
+
+            return true;
+        } catch (error) {
+            console.error('Error answering callback query:', error);
+            return false;
+        }
+    }
+
+    async handleSchedulePhotoCallback(chatId, data, callbackQueryId = null) {
+        await this.answerCallbackQuery(callbackQueryId);
+
+        try {
+            const context = await parseSchedulePhotoCallbackData(data, this.env);
+            if (!context) {
+                await this.sendMessage(chatId, '❌ Не удалось обработать запрос фото расписания.');
+                return;
+            }
+
+            const { week, educationType, group } = context;
+            const schedules = await this.scheduleStorage.getAllSchedules();
+            const schedule = week === 'next'
+                ? this.findScheduleForNextWeek(schedules, educationType)
+                : this.findScheduleForCurrentWeek(schedules, educationType);
+
+            if (!schedule) {
+                const weekText = week === 'next' ? 'следующую' : 'текущую';
+                await this.sendMessage(chatId, `❌ Не найдено расписание на ${weekText} неделю для ${educationType}.`);
+                return;
+            }
+
+            const periodInfo = this.getSchedulePeriodInfo(schedule.fileName);
+            const weekText = week === 'next' ? 'следующая' : 'текущая';
+            const caption = this.buildScheduleCaption(periodInfo, weekText);
+            const scheduleVersion = getScheduleCacheVersion(schedule);
+
+            const sent = await this.fetchAndSendScheduleScreenshots(chatId, {
+                educationType,
+                week,
+                group,
+                scheduleVersion,
+                caption
+            });
+
+            if (!sent) {
+                await this.sendMessage(chatId, '❌ Не удалось получить фото расписания. Попробуйте позже.');
+            }
+        } catch (error) {
+            console.error('Error handling schedule photo callback:', error);
+            try {
+                await this.sendMessage(chatId, '❌ Не удалось получить фото расписания. Попробуйте позже.');
+            } catch (sendError) {
+                console.error('Error sending schedule photo failure message:', sendError);
+            }
         }
     }
 

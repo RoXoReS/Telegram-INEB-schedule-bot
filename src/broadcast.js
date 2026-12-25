@@ -1,8 +1,10 @@
 import { UserStorage, GroupStorage, ScheduleStorage } from './storage.js';
 import { getScheduleType, shouldNotifyForFile } from './schedule-utils.js';
-import { parseEducationType, escapeHtml } from './utils.js';
-import { fetchScheduleScreenshots, getScheduleCacheVersion } from './screenshot.js';
-import { sendTelegramPhotoAlbum } from './telegram-media.js';
+import { parseEducationType } from './utils.js';
+import {
+    createSchedulePhotoCallbackData,
+    buildSchedulePhotoReplyMarkup
+} from './schedule-photo-callback.js';
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 const MAX_SEND_ATTEMPTS = 4;
@@ -44,11 +46,7 @@ class SimpleTelegramSender {
         }
     }
 
-    async sendPhotoAlbum(chatId, photos) {
-        return sendTelegramPhotoAlbum(this.botToken, chatId, photos);
-    }
-
-    async sendDocument(chatId, documentBuffer, fileName, caption = '') {
+    async sendDocument(chatId, documentBuffer, fileName, caption = '', replyMarkup = null) {
         const url = `https://api.telegram.org/bot${this.botToken}/sendDocument`;
         
         if (!documentBuffer || documentBuffer.byteLength === 0) {
@@ -71,6 +69,9 @@ class SimpleTelegramSender {
                 formData.append('chat_id', chatId.toString());
                 formData.append('caption', caption);
                 formData.append('parse_mode', 'HTML');
+                if (replyMarkup) {
+                    formData.append('reply_markup', JSON.stringify(replyMarkup));
+                }
                 
                 const blob = new Blob([documentBuffer], { type: mimeType });
                 formData.append('document', blob, fileName);
@@ -118,41 +119,6 @@ class SimpleTelegramSender {
         }
 
         return false;
-    }
-
-    async sendPhoto(chatId, photoBuffer, fileName, caption = '', mimeType = 'image/png') {
-        const url = `https://api.telegram.org/bot${this.botToken}/sendPhoto`;
-
-        if (!photoBuffer || photoBuffer.byteLength === 0) {
-            console.error(`Cannot send empty photo to ${chatId}: ${fileName}`);
-            return false;
-        }
-
-        try {
-            const formData = new FormData();
-            formData.append('chat_id', chatId.toString());
-            formData.append('caption', caption);
-            formData.append('parse_mode', 'HTML');
-            const blob = new Blob([photoBuffer], { type: mimeType });
-            formData.append('photo', blob, fileName);
-
-            const response = await fetch(url, {
-                method: 'POST',
-                body: formData
-            });
-
-            if (response.ok) {
-                console.log('✅ Photo sent successfully via Telegram');
-                return true;
-            }
-
-            const errorText = await response.text();
-            console.error(`❌ Telegram Photo API error for ${chatId}:`, errorText);
-            return false;
-        } catch (error) {
-            console.error(`💥 Error sending photo to ${chatId}:`, error);
-            return false;
-        }
     }
 }
 
@@ -223,45 +189,6 @@ export async function broadcastNewSchedule(env, file, isUpdate = false, options 
             return { sentCount: 0, total: 0, failed: [], error: `Не удалось определить тип образования из файла: ${file.fileName}` };
         }
 
-        let storedScheduleMetadata = null;
-        try {
-            const rawMetadata = await env?.METADATA_STORAGE?.get?.(file.fileName);
-            if (rawMetadata) {
-                if (typeof rawMetadata === 'string') {
-                    const parsed = JSON.parse(rawMetadata);
-                    if (parsed && typeof parsed === 'object') {
-                        storedScheduleMetadata = parsed;
-                    }
-                } else if (typeof rawMetadata === 'object') {
-                    storedScheduleMetadata = rawMetadata;
-                }
-            }
-        } catch (error) {
-            console.warn(`⚠️ Failed to read metadata for schedule version: ${file.fileName}`, error?.message || error);
-        }
-
-        let scheduleFileBuffer = file.fileBuffer ?? null;
-        if (!scheduleFileBuffer && typeof scheduleStorage.getSchedule === 'function') {
-            try {
-                const storedSchedule = await scheduleStorage.getSchedule(file.fileName);
-                if (storedSchedule?.file) {
-                    scheduleFileBuffer = storedSchedule.file;
-                }
-            } catch (error) {
-                console.warn(`⚠️ Failed to load schedule file for versioning: ${file.fileName}`, error?.message || error);
-            }
-        }
-
-        const scheduleVersion = getScheduleCacheVersion({
-            ...file,
-            fileBuffer: scheduleFileBuffer ?? file.fileBuffer,
-            fileName: file.fileName,
-            metadata: {
-                ...(file.metadata && typeof file.metadata === 'object' ? file.metadata : {}),
-                ...(storedScheduleMetadata || {})
-            }
-        });
-
         console.log(`📨 Broadcasting schedule: ${file.fileName}, type: ${educationType}, isUpdate: ${isUpdate}${isTestBroadcast ? ', TEST MODE' : ''}`);
 
         const recipients = [];
@@ -278,7 +205,22 @@ export async function broadcastNewSchedule(env, file, isUpdate = false, options 
                 const recipientKey = `${kind}:${chatId}`;
                 if (seenRecipients.has(recipientKey)) continue;
                 seenRecipients.add(recipientKey);
-                recipients.push({ chatId, kind });
+
+                let recipientSettings = null;
+                try {
+                    recipientSettings = isGroup
+                        ? await groupStorage.getGroup(chatId)
+                        : await userStorage.getUser(chatId);
+                } catch (error) {
+                    console.warn(`⚠️ Failed to load settings for test recipient ${chatId}:`, error?.message || error);
+                }
+
+                recipients.push({
+                    chatId,
+                    kind,
+                    screenshotEnabled: recipientSettings?.experimental_screenshot === true,
+                    selectedGroup: recipientSettings?.selected_group || null
+                });
             }
         } else {
             const allUsers = await userStorage.getAllUsers();
@@ -392,109 +334,27 @@ export async function broadcastNewSchedule(env, file, isUpdate = false, options 
             }
         }
 
-        const webWeek = scheduleType === 'next' ? 'next' : 'current';
-        const screenshotCache = new Map();
-        const screenshotQueue = [];
-        let activeScreenshots = 0;
-        const MAX_SCREENSHOT_CONCURRENCY = 2;
-
-        const processScreenshotQueue = () => {
-            while (activeScreenshots < MAX_SCREENSHOT_CONCURRENCY && screenshotQueue.length > 0) {
-                const job = screenshotQueue.shift();
-                activeScreenshots++;
-                Promise.resolve()
-                    .then(job.task)
-                    .then(job.resolve, error => {
-                        console.warn('⚠️ Experimental screenshot fetch failed in broadcast:', error?.message || error);
-                        job.resolve(null);
-                    })
-                    .finally(() => {
-                        activeScreenshots--;
-                        processScreenshotQueue();
-                    });
-            }
-        };
-
-        const getScheduleScreenshots = (selectedGroup) => {
-            const cacheKey = selectedGroup || '__default__';
-            if (!screenshotCache.has(cacheKey)) {
-                const screenshotPromise = new Promise(resolve => {
-                    screenshotQueue.push({
-                        task: () => fetchScheduleScreenshots(env, {
-                            educationType,
-                            week: webWeek,
-                            group: selectedGroup,
-                            scheduleVersion
-                        }),
-                        resolve
-                    });
-                    processScreenshotQueue();
-                });
-                screenshotCache.set(cacheKey, screenshotPromise);
-            }
-            return screenshotCache.get(cacheKey);
-        };
+        const screenshotWeek = scheduleType === 'next' ? 'next' : 'current';
 
         const sendSchedule = async (recipient) => {
             const { chatId, screenshotEnabled, selectedGroup } = recipient;
             try {
+                let replyMarkup = null;
                 if (screenshotEnabled) {
                     try {
-                        const screenshots = await getScheduleScreenshots(selectedGroup);
-                        if (
-                            Array.isArray(screenshots) &&
-                            screenshots.length > 0 &&
-                            screenshots.every(image => image?.buffer && image.buffer.byteLength >= 1000)
-                        ) {
-                            const totalParts = screenshots.length;
-                            const groupCaption = selectedGroup
-                                ? `\n👥 Группа: <b>${escapeHtml(selectedGroup)}</b>`
-                                : '';
-
-                            if (totalParts === 1) {
-                                const screenshot = screenshots[0];
-                                const extension = screenshot.extension || 'png';
-                                const fileName = `schedule_${webWeek}.${extension}`;
-                                const success = await telegramSender.sendPhoto(
-                                    chatId,
-                                    screenshot.buffer,
-                                    fileName,
-                                    `${broadcastMessage}${groupCaption}`,
-                                    screenshot.contentType || (extension === 'jpg' ? 'image/jpeg' : 'image/png')
-                                );
-                                if (success) {
-                                    console.log(`✅ Screenshot sent to ${chatId}: ${file.fileName} (1 part, group: ${selectedGroup || 'default'})`);
-                                    return true;
-                                }
-                                console.warn(`⚠️ Screenshot send failed for ${chatId}, falling back to document: ${file.fileName}`);
-                            } else {
-                                const photos = screenshots.map((screenshot, index) => {
-                                    const partNumber = index + 1;
-                                    const extension = screenshot.extension || 'png';
-                                    return {
-                                        buffer: screenshot.buffer,
-                                        contentType: screenshot.contentType || (extension === 'jpg' ? 'image/jpeg' : 'image/png'),
-                                        fileName: `schedule_${webWeek}_part${partNumber}.${extension}`,
-                                        caption: partNumber === 1 ? `${broadcastMessage}${groupCaption}` : ''
-                                    };
-                                });
-                                const success = await telegramSender.sendPhotoAlbum(chatId, photos);
-                                if (success) {
-                                    console.log(`✅ Screenshot album sent to ${chatId}: ${file.fileName} (${totalParts} part(s), group: ${selectedGroup || 'default'})`);
-                                    return true;
-                                }
-                                console.warn(`⚠️ Screenshot media group send failed for ${chatId}, falling back to document: ${file.fileName}`);
-                            }
-                        } else {
-                            console.warn(`⚠️ Screenshot unavailable for ${chatId}, falling back to document: ${file.fileName}`);
-                        }
-                    } catch (screenshotError) {
-                        console.error(`💥 Experimental screenshot error for ${chatId}, falling back to document:`, screenshotError);
+                        const callbackData = await createSchedulePhotoCallbackData(env, {
+                            week: screenshotWeek,
+                            educationType,
+                            group: selectedGroup
+                        });
+                        replyMarkup = buildSchedulePhotoReplyMarkup(callbackData);
+                    } catch (error) {
+                        console.warn(`⚠️ Failed to build photo button for ${chatId}:`, error?.message || error);
                     }
                 }
 
                 if (pdfBuffer) {
-                    const success = await telegramSender.sendDocument(chatId, pdfBuffer, pdfFileName, broadcastMessage);
+                    const success = await telegramSender.sendDocument(chatId, pdfBuffer, pdfFileName, broadcastMessage, replyMarkup);
                     if (success) {
                         console.log(`✅ PDF sent to ${chatId}: ${file.fileName}`);
                         return true;
@@ -504,7 +364,7 @@ export async function broadcastNewSchedule(env, file, isUpdate = false, options 
 
                 const excelBuffer = await getExcelBuffer();
                 if (excelBuffer) {
-                    const success = await telegramSender.sendDocument(chatId, excelBuffer, file.fileName, broadcastMessage);
+                    const success = await telegramSender.sendDocument(chatId, excelBuffer, file.fileName, broadcastMessage, replyMarkup);
                     if (success) {
                         console.log(`✅ Excel sent to ${chatId}: ${file.fileName}`);
                         return true;
