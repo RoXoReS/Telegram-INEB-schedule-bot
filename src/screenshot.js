@@ -98,25 +98,196 @@ export function buildScheduleWebUrl(env, { educationType = 'СПО', week = 'cur
     return `${getWebAppUrl(env)}/?${params.toString()}`;
 }
 
+const SCREENSHOT_INFO_TIMEOUT_MS = 8000;
+const SCREENSHOT_DAYS_PER_PART = 3;
+const SCREENSHOT_MAX_PARTS = 20;
+
+function normalizePositiveInteger(value, fallback = 1, max = Infinity) {
+    const number = Number(value);
+    if (!Number.isFinite(number) || number < 1) return fallback;
+    return Math.min(Math.floor(number), max);
+}
+
+function normalizeScreenshotParts(value) {
+    return normalizePositiveInteger(value, 1, SCREENSHOT_MAX_PARTS);
+}
+
 /**
- * Экспериментальная отправка скриншота. Возвращает { buffer, contentType, extension } или null.
+ * Получает информацию о разбиении скриншота на части через /api/screenshot-info/.
+ * При ошибке/старом деплое/невалидном ответе безопасно возвращает parts = 1.
+ * Количество частей ограничено SCREENSHOT_MAX_PARTS.
+ */
+export async function fetchScheduleScreenshotInfo(env, options = {}) {
+    const { educationType = 'СПО', week = 'current', group = null } = options || {};
+    const baseUrl = getWebAppUrl(env);
+    const type = normalizeWebEducationType(educationType);
+    const normalizedWeek = normalizeWebWeek(week);
+    const params = new URLSearchParams();
+    params.set('type', type);
+    params.set('week', normalizedWeek);
+    if (group) {
+        params.set('group', String(group));
+    }
+    const url = `${baseUrl}/api/screenshot-info/?${params.toString()}`;
+
+    const fallback = {
+        status: 'unavailable',
+        days: 0,
+        parts: 1,
+        daysPerPart: SCREENSHOT_DAYS_PER_PART,
+        group: group ?? null,
+        type,
+        week: normalizedWeek
+    };
+
+    try {
+        const data = await fetchJsonWithTimeout(url, SCREENSHOT_INFO_TIMEOUT_MS);
+        if (!data || typeof data !== 'object' || Array.isArray(data)) {
+            return fallback;
+        }
+
+        const status = typeof data.status === 'string' ? data.status : 'unavailable';
+        const rawDays = Number(data.days);
+        const days = Number.isFinite(rawDays) && rawDays > 0 ? Math.floor(rawDays) : 0;
+        const rawDaysPerPart = Number(data.days_per_part);
+        const daysPerPart = Number.isFinite(rawDaysPerPart) && rawDaysPerPart > 0
+            ? Math.floor(rawDaysPerPart)
+            : SCREENSHOT_DAYS_PER_PART;
+
+        let parts = 1;
+        if (status === 'success') {
+            const rawParts = Number(data.parts);
+            if (Number.isFinite(rawParts) && rawParts >= 1) {
+                parts = normalizeScreenshotParts(rawParts);
+            }
+        }
+
+        return {
+            status,
+            days,
+            parts,
+            daysPerPart,
+            group: group ?? (typeof data.group === 'string' ? data.group : null),
+            type,
+            week: normalizedWeek
+        };
+    } catch (error) {
+        console.warn(`⚠️ Failed to fetch screenshot info from ${url}:`, error?.message || error);
+        return fallback;
+    }
+}
+
+export async function fetchSchedulePartCount(env, options = {}) {
+    const info = await fetchScheduleScreenshotInfo(env, options);
+    return info.parts;
+}
+
+function addScreenshotPart(targetUrl, part, parts) {
+    if (!Number.isInteger(parts) || parts <= 1) return targetUrl;
+    try {
+        const url = new URL(targetUrl);
+        url.searchParams.set('part', String(part));
+        return url.toString();
+    } catch (error) {
+        return targetUrl;
+    }
+}
+
+/**
+ * Сохраняет результат части в KV не более одного раза, даже если один и тот же
+ * объект результата ожидают несколько параллельных вызовов.
+ */
+async function ensureScreenshotEntryCached(env, entry) {
+    if (!entry || entry.cacheHit || entry.cacheWritten || !entry.image?.buffer) return;
+    if (!entry.cacheWritePromise) {
+        entry.cacheWritePromise = (async () => {
+            await writeCachedScreenshot(env, entry.cacheKey, entry.image.buffer);
+            entry.cacheWritten = true;
+        })();
+    }
+    await entry.cacheWritePromise;
+}
+
+/**
+ * Внутренняя загрузка одной части скриншота.
+ * Чтение KV и генерация объединены в один in-flight промис на cacheKey:
+ * параллельные вызовы ждут общий результат и не генерируют/не пишут его повторно.
+ * Возвращает общий объект { cacheKey, image, cacheHit, ... } или null.
+ */
+async function fetchScheduleScreenshotEntry(env, options = {}, { writeCache = true } = {}) {
+    const normalizedOptions = options && typeof options === 'object' ? options : {};
+    const part = normalizePositiveInteger(normalizedOptions.part, 1, SCREENSHOT_MAX_PARTS);
+    const parts = normalizeScreenshotParts(normalizedOptions.parts);
+    const cacheKey = await buildScreenshotCacheKey(env, normalizedOptions);
+
+    let operationPromise = inFlightScreenshots.get(cacheKey);
+    let isOwner = false;
+
+    if (!operationPromise) {
+        isOwner = true;
+        operationPromise = (async () => {
+            const cachedImage = await readCachedScreenshot(env, cacheKey);
+            if (cachedImage) {
+                return {
+                    cacheKey,
+                    image: cachedImage,
+                    cacheHit: true,
+                    cacheWritten: true,
+                    cacheWritePromise: null
+                };
+            }
+
+            const targetUrl = addScreenshotCacheBuster(
+                addScreenshotPart(buildScheduleWebUrl(env, normalizedOptions), part, parts),
+                cacheKey
+            );
+            const providers = getScreenshotProviders(env);
+
+            for (const provider of providers) {
+                try {
+                    const image = await provider.capture(env, targetUrl);
+                    if (image?.buffer && image.buffer.byteLength >= 1000) {
+                        return {
+                            cacheKey,
+                            image,
+                            cacheHit: false,
+                            cacheWritten: false,
+                            cacheWritePromise: null
+                        };
+                    }
+                } catch (error) {
+                    console.warn(`⚠️ Screenshot provider ${provider.name} failed:`, error?.message || error);
+                }
+            }
+
+            return null;
+        })();
+        inFlightScreenshots.set(cacheKey, operationPromise);
+    }
+
+    try {
+        const entry = await operationPromise;
+        if (!entry) return null;
+        if (writeCache && !entry.cacheHit) {
+            await ensureScreenshotEntryCached(env, entry);
+        }
+        return entry;
+    } finally {
+        if (isOwner && inFlightScreenshots.get(cacheKey) === operationPromise) {
+            inFlightScreenshots.delete(cacheKey);
+        }
+    }
+}
+
+/**
+ * Экспериментальная отправка скриншота одной части.
+ * Возвращает { buffer, contentType, extension } или null.
  * Провайдеры: нативный Cloudflare Browser Run (binding BROWSER) и keyless-фолбэк WordPress mShots.
  */
 export async function fetchScheduleScreenshot(env, options = {}) {
     try {
-        const targetUrl = addScreenshotCacheBuster(buildScheduleWebUrl(env, options));
-        const providers = getScreenshotProviders(env);
-
-        for (const provider of providers) {
-            try {
-                const image = await provider.capture(env, targetUrl);
-                if (image?.buffer && image.buffer.byteLength >= 1000) {
-                    return image;
-                }
-            } catch (error) {
-                console.warn(`⚠️ Screenshot provider ${provider.name} failed:`, error?.message || error);
-            }
-        }
+        const entry = await fetchScheduleScreenshotEntry(env, options, { writeCache: true });
+        return entry?.image || null;
     } catch (error) {
         console.error('💥 Error fetching schedule screenshot:', error);
     }
@@ -124,21 +295,268 @@ export async function fetchScheduleScreenshot(env, options = {}) {
     return null;
 }
 
-const SCREENSHOT_CACHE_BUCKET_MS = 10 * 60 * 1000;
+/**
+ * Получает все части скриншота по порядку part=1..parts.
+ * Если хотя бы одна часть недоступна/невалидна, возвращает null (без частичных фото)
+ * и не записывает частичные результаты в KV-кэш.
+ */
+export async function fetchScheduleScreenshots(env, options = {}) {
+    try {
+        const normalizedOptions = options && typeof options === 'object' ? options : {};
+        let parts;
+        if (normalizedOptions.parts !== undefined && normalizedOptions.parts !== null) {
+            parts = normalizeScreenshotParts(normalizedOptions.parts);
+        } else {
+            parts = await fetchSchedulePartCount(env, normalizedOptions);
+        }
+        parts = normalizeScreenshotParts(parts);
+
+        const setOptions = { ...normalizedOptions, parts };
+        const setFlightKey = `set:${await buildScreenshotCacheKey(env, { ...setOptions, part: 1 })}`;
+
+        let setPromise = inFlightScreenshotSets.get(setFlightKey);
+        let isOwner = false;
+
+        if (!setPromise) {
+            isOwner = true;
+            setPromise = (async () => {
+                const entries = [];
+                for (let part = 1; part <= parts; part++) {
+                    const entry = await fetchScheduleScreenshotEntry(env, {
+                        ...normalizedOptions,
+                        part,
+                        parts
+                    }, { writeCache: false });
+                    if (!entry?.image?.buffer || entry.image.buffer.byteLength < 1000) {
+                        console.warn(`⚠️ Screenshot part ${part}/${parts} unavailable, aborting multi-part screenshot`);
+                        return null;
+                    }
+                    entries.push(entry);
+                }
+
+                // Все части получены и валидны — только теперь сохраняем новые части в KV.
+                for (const entry of entries) {
+                    if (!entry.cacheHit) {
+                        await ensureScreenshotEntryCached(env, entry);
+                    }
+                }
+
+                return entries.map(entry => entry.image);
+            })();
+            inFlightScreenshotSets.set(setFlightKey, setPromise);
+        }
+
+        try {
+            return await setPromise;
+        } finally {
+            if (isOwner && inFlightScreenshotSets.get(setFlightKey) === setPromise) {
+                inFlightScreenshotSets.delete(setFlightKey);
+            }
+        }
+    } catch (error) {
+        console.error('💥 Error fetching schedule screenshots:', error);
+        return null;
+    }
+}
+
+const SCREENSHOT_CACHE_SCHEMA_VERSION = 1;
+const SCREENSHOT_CACHE_KEY_PREFIX = `shot_v${SCREENSHOT_CACHE_SCHEMA_VERSION}_`;
+const SCREENSHOT_CACHE_TTL_SECONDS = 14 * 24 * 60 * 60;
+const inFlightScreenshots = new Map();
+const inFlightScreenshotSets = new Map();
 const MSHOTS_POLL_ATTEMPTS = 7;
 const MSHOTS_POLL_DELAY_MS = 2500;
+
+function normalizeVersionValue(value) {
+    if (value === undefined || value === null) return null;
+    if (value instanceof Date) {
+        return Number.isNaN(value.getTime()) ? null : value.toISOString();
+    }
+    if (typeof value === 'number') {
+        return Number.isFinite(value) ? String(value) : null;
+    }
+    if (typeof value === 'boolean') {
+        return value ? 'true' : 'false';
+    }
+    if (typeof value === 'string') {
+        const trimmed = value.trim();
+        return trimmed ? trimmed : null;
+    }
+    if (typeof value === 'object') {
+        try {
+            return JSON.stringify(value);
+        } catch (error) {
+            return String(value);
+        }
+    }
+    return String(value);
+}
+
+function pickVersionField(sources, names) {
+    for (const source of sources) {
+        if (!source || typeof source !== 'object') continue;
+        for (const name of names) {
+            const normalized = normalizeVersionValue(source[name]);
+            if (normalized !== null) return normalized;
+        }
+    }
+    return null;
+}
+
+function getSourceByteLength(source) {
+    const candidates = [source?.fileBuffer, source?.file, source?.buffer, source?.bytes];
+    for (const candidate of candidates) {
+        if (!candidate) continue;
+        if (typeof candidate.byteLength === 'number') return candidate.byteLength;
+        if (typeof candidate.length === 'number') return candidate.length;
+    }
+    if (typeof source?.byteLength === 'number') return source.byteLength;
+    return null;
+}
+
+/**
+ * Детерминированная версия расписания для инвалидации кэша скриншотов.
+ * Меняется при смене файла или его метаданных (saved_at, comment_date/comment_id и т.д.).
+ */
+export function buildScheduleCacheVersion(input = {}) {
+    const source = input && typeof input === 'object' ? input : {};
+    const rawMetadata = source.metadata && typeof source.metadata === 'object' ? source.metadata : null;
+    // Метаданные имеют приоритет, но не должны маскировать поля верхнего уровня.
+    const fieldSources = [rawMetadata || {}, source];
+    const pick = (...names) => pickVersionField(fieldSources, names);
+    const fileName = normalizeVersionValue(
+        source.fileName ?? source.file_name ?? rawMetadata?.file_name ?? rawMetadata?.fileName
+    ) ?? '';
+    const byteLength = getSourceByteLength(source);
+
+    const identity = {
+        fileName,
+        saved_at: pick('saved_at'),
+        downloaded_at: pick('downloaded_at'),
+        updated_at: pick('updated_at'),
+        comment_date: pick('comment_date'),
+        commentDate: pick('commentDate'),
+        comment_id: pick('comment_id'),
+        commentId: pick('commentId'),
+        date: pick('date'),
+        size: pick('size'),
+        file_size: byteLength === null ? null : String(byteLength)
+    };
+
+    return JSON.stringify(identity);
+}
+
+export function getScheduleCacheVersion(schedule) {
+    return buildScheduleCacheVersion(schedule);
+}
+
+/**
+ * Ключ KV-кэша скриншота: SHA-256 от стабильного JSON параметров запроса и версии расписания.
+ */
+export async function buildScreenshotCacheKey(env, options = {}) {
+    const rawGroup = options?.group;
+    const normalizedGroup = rawGroup === undefined || rawGroup === null
+        ? null
+        : String(rawGroup).trim().toLowerCase();
+    const group = normalizedGroup ? normalizedGroup : null;
+
+    let scheduleVersion = options?.scheduleVersion;
+    if (scheduleVersion === undefined || scheduleVersion === null || scheduleVersion === '') {
+        if (options?.schedule) {
+            scheduleVersion = getScheduleCacheVersion(options.schedule);
+        } else {
+            scheduleVersion = null;
+        }
+    } else if (typeof scheduleVersion === 'object') {
+        scheduleVersion = getScheduleCacheVersion(scheduleVersion);
+    } else {
+        scheduleVersion = String(scheduleVersion);
+    }
+
+    const payload = {
+        schema: SCREENSHOT_CACHE_SCHEMA_VERSION,
+        baseUrl: getWebAppUrl(env),
+        educationType: normalizeWebEducationType(options?.educationType),
+        week: normalizeWebWeek(options?.week),
+        group,
+        scheduleVersion,
+        part: normalizePositiveInteger(options?.part, 1, SCREENSHOT_MAX_PARTS),
+        parts: normalizeScreenshotParts(options?.parts)
+    };
+
+    const bytes = new TextEncoder().encode(JSON.stringify(payload));
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+    const hex = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+    return `${SCREENSHOT_CACHE_KEY_PREFIX}${hex}`;
+}
 
 function sleep(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function addScreenshotCacheBuster(targetUrl) {
+function addScreenshotCacheBuster(targetUrl, cacheKey) {
     try {
         const url = new URL(targetUrl);
-        url.searchParams.set('shot', String(Math.floor(Date.now() / SCREENSHOT_CACHE_BUCKET_MS)));
+        const key = String(cacheKey || '');
+        const token = key.startsWith(SCREENSHOT_CACHE_KEY_PREFIX)
+            ? key.slice(SCREENSHOT_CACHE_KEY_PREFIX.length)
+            : key;
+        url.searchParams.set('shot', token.slice(0, 16));
         return url.toString();
     } catch (error) {
         return targetUrl;
+    }
+}
+
+function toArrayBuffer(value) {
+    if (!value) return null;
+    if (value instanceof ArrayBuffer || Object.prototype.toString.call(value) === '[object ArrayBuffer]') {
+        return value;
+    }
+    if (ArrayBuffer.isView(value)) {
+        return value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
+    }
+    return null;
+}
+
+async function readCachedScreenshot(env, cacheKey) {
+    const cache = env?.SCREENSHOT_CACHE;
+    if (!cache || typeof cache.get !== 'function') return null;
+
+    try {
+        const cached = await cache.get(cacheKey, { type: 'arrayBuffer' });
+        if (!cached) return null;
+
+        const buffer = toArrayBuffer(cached);
+        const image = buffer ? validateScreenshotImage(buffer) : null;
+        if (!image) {
+            console.warn(`⚠️ Invalid cached screenshot (${cacheKey}), deleting`);
+            try {
+                if (typeof cache.delete === 'function') {
+                    await cache.delete(cacheKey);
+                }
+            } catch (deleteError) {
+                console.warn('⚠️ Failed to delete invalid cached screenshot:', deleteError?.message || deleteError);
+            }
+            return null;
+        }
+        return image;
+    } catch (error) {
+        console.warn('⚠️ Failed to read screenshot from cache:', error?.message || error);
+        return null;
+    }
+}
+
+async function writeCachedScreenshot(env, cacheKey, buffer) {
+    const cache = env?.SCREENSHOT_CACHE;
+    if (!cache || typeof cache.put !== 'function') return;
+
+    try {
+        const arrayBuffer = toArrayBuffer(buffer);
+        if (!arrayBuffer) return;
+        await cache.put(cacheKey, arrayBuffer, { expirationTtl: SCREENSHOT_CACHE_TTL_SECONDS });
+    } catch (error) {
+        console.warn('⚠️ Failed to write screenshot to cache:', error?.message || error);
     }
 }
 

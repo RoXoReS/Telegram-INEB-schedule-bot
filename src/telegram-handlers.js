@@ -1,5 +1,5 @@
 import { parseEducationType, getWeekStart, getWeekEnd, escapeHtml } from './utils.js';
-import { fetchScheduleGroups, fetchScheduleScreenshot } from './screenshot.js';
+import { fetchScheduleGroups, fetchScheduleScreenshots, getScheduleCacheVersion } from './screenshot.js';
 import { 
     getScheduleType, 
     extractDatesFromFileName, 
@@ -545,7 +545,7 @@ export class TelegramHandlers {
             if (currentSchedule) {
                 const periodInfo = this.getSchedulePeriodInfo(currentSchedule.fileName);
                 const caption = this.buildScheduleCaption(periodInfo, 'текущая');
-                const screenshotSent = await this.trySendScheduleScreenshot(chatId, entity, 'current', caption, statusId);
+                const screenshotSent = await this.trySendScheduleScreenshot(chatId, entity, 'current', caption, statusId, currentSchedule);
                 if (!screenshotSent) {
                     await this.sendScheduleAsPDF(chatId, currentSchedule.fileName, caption, statusId);
                 }
@@ -575,7 +575,7 @@ export class TelegramHandlers {
             if (nextSchedule) {
                 const periodInfo = this.getSchedulePeriodInfo(nextSchedule.fileName);
                 const caption = this.buildScheduleCaption(periodInfo, 'следующая');
-                const screenshotSent = await this.trySendScheduleScreenshot(chatId, entity, 'next', caption, statusId);
+                const screenshotSent = await this.trySendScheduleScreenshot(chatId, entity, 'next', caption, statusId, nextSchedule);
                 if (!screenshotSent) {
                     await this.sendScheduleAsPDF(chatId, nextSchedule.fileName, caption, statusId);
                 }
@@ -607,7 +607,7 @@ export class TelegramHandlers {
                 const periodInfo = this.getSchedulePeriodInfo(schedule.fileName);
                 const weekText = weekOffset === 0 ? 'текущая' : 'следующая';
                 const caption = this.buildScheduleCaption(periodInfo, weekText);
-                const screenshotSent = await this.trySendScheduleScreenshot(chatId, groupSettings, week, caption, statusMessageId);
+                const screenshotSent = await this.trySendScheduleScreenshot(chatId, groupSettings, week, caption, statusMessageId, schedule);
                 if (!screenshotSent) {
                     await this.sendScheduleAsPDF(chatId, schedule.fileName, caption, statusMessageId);
                 }
@@ -627,41 +627,61 @@ export class TelegramHandlers {
             `📅 Неделя ${escapeHtml(weekText)}`;
     }
 
-    async trySendScheduleScreenshot(chatId, entity, week, caption, statusMessageId = null) {
+    async trySendScheduleScreenshot(chatId, entity, week, caption, statusMessageId = null, schedule = null) {
         if (!entity || entity.experimental_screenshot !== true) {
             return false;
         }
 
         try {
-            const result = await fetchScheduleScreenshot(this.env, {
+            const scheduleVersion = schedule ? getScheduleCacheVersion(schedule) : null;
+            const screenshots = await fetchScheduleScreenshots(this.env, {
                 educationType: entity.education_type || 'СПО',
                 week,
-                group: entity.selected_group || null
+                group: entity.selected_group || null,
+                scheduleVersion
             });
 
-            if (!result || !result.buffer || result.buffer.byteLength < 1000) {
-                console.warn('⚠️ Experimental screenshot failed: empty image, falling back to document');
+            if (
+                !Array.isArray(screenshots) ||
+                screenshots.length === 0 ||
+                screenshots.some(image => !image?.buffer || image.buffer.byteLength < 1000)
+            ) {
+                console.warn('⚠️ Experimental screenshot failed: incomplete image set, falling back to document');
                 return false;
             }
 
-            const screenshotCaption = entity.selected_group
-                ? `${caption}\n👥 Группа: <b>${escapeHtml(entity.selected_group)}</b>`
-                : caption;
-            const extension = result.extension || 'png';
-            const success = await this.sendPhoto(
-                chatId,
-                result.buffer,
-                `schedule_${week}.${extension}`,
-                screenshotCaption,
-                result.contentType || (extension === 'jpg' ? 'image/jpeg' : 'image/png')
-            );
+            const totalParts = screenshots.length;
+            const groupCaption = entity.selected_group
+                ? `\n👥 Группа: <b>${escapeHtml(entity.selected_group)}</b>`
+                : '';
 
-            if (!success) {
-                console.warn('⚠️ Experimental screenshot sendPhoto failed, falling back to document');
-                return false;
+            for (let index = 0; index < totalParts; index++) {
+                const image = screenshots[index];
+                const partNumber = index + 1;
+                let screenshotCaption = `${caption}${groupCaption}`;
+                if (totalParts > 1) {
+                    screenshotCaption += `\n📄 Часть ${partNumber}/${totalParts}`;
+                }
+
+                const extension = image.extension || 'png';
+                const fileName = totalParts > 1
+                    ? `schedule_${week}_part${partNumber}.${extension}`
+                    : `schedule_${week}.${extension}`;
+                const success = await this.sendPhoto(
+                    chatId,
+                    image.buffer,
+                    fileName,
+                    screenshotCaption,
+                    image.contentType || (extension === 'jpg' ? 'image/jpeg' : 'image/png')
+                );
+
+                if (!success) {
+                    console.warn(`⚠️ Experimental screenshot sendPhoto failed (part ${partNumber}/${totalParts}), falling back to document`);
+                    return false;
+                }
             }
 
-            console.log(`✅ Experimental screenshot sent to ${chatId} (${week}, group: ${entity.selected_group || 'default'})`);
+            console.log(`✅ Experimental screenshot sent to ${chatId} (${week}, ${totalParts} part(s), group: ${entity.selected_group || 'default'})`);
             if (statusMessageId) {
                 await this.deleteMessage(chatId, statusMessageId);
             }

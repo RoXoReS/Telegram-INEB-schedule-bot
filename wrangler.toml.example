@@ -42,6 +42,10 @@ id = "REPLACE_ME"
 binding = "ADMIN_STORAGE"
 id = "REPLACE_ME"
 
+[[kv_namespaces]]
+binding = "SCREENSHOT_CACHE"
+id = "REPLACE_ME"
+
 # Cron триггер для проверки обновлений каждые 10 минут
 [triggers]
 crons = ["*/10 * * * *"]

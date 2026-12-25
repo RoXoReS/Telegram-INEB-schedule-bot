@@ -62,7 +62,7 @@ cp wrangler.toml.example wrangler.toml
 
 #### Создание KV-хранилищ
 
-Боту нужно **7 KV namespace'ов**. Создайте их командами:
+Боту нужно **8 KV namespace'ов**. Создайте их командами:
 
 ```bash
 npx wrangler kv:namespace create USER_STORAGE
@@ -72,6 +72,7 @@ npx wrangler kv:namespace create METADATA_STORAGE
 npx wrangler kv:namespace create PDF_CACHE
 npx wrangler kv:namespace create RATE_LIMIT_STORAGE
 npx wrangler kv:namespace create ADMIN_STORAGE
+npx wrangler kv:namespace create SCREENSHOT_CACHE
 ```
 
 Каждая команда выведет что-то вроде:
@@ -234,6 +235,8 @@ Zamzar API → конвертация в PDF (или fallback на Excel)
 
 - Основной способ — нативный **Cloudflare Browser Run** через binding `BROWSER` (без сторонних API-токенов). На бесплатном плане Workers доступно 10 браузерных минут в день.
 - Если binding недоступен или рендер не удался, используется бесплатный keyless-фолбэк **WordPress mShots**.
+- Готовые скриншоты кэшируются в KV `SCREENSHOT_CACHE` (14 дней) по ключу «тип образования + неделя + группа + версия расписания + номер/количество частей». Повторные запросы не тратят лимиты Browser Run. Когда приходит новое или обновлённое расписание, версия меняется, и скриншоты автоматически перегенерируются.
+- Длинное расписание делится на части по **3 дня** на одно фото (через `/api/screenshot-info/` веб-приложения): шапка остаётся только на первой части, примечание — только на последней; при нескольких частях подпись содержит `📄 Часть X/Y`. Если какую-либо часть не удалось получить или отправить, бот отправляет обычный PDF/Excel.
 - Если оба способа не сработали, бот автоматически отправляет обычный PDF/Excel — обычная работа бота не нарушается.
 - Адрес веб-приложения можно переопределить переменной `SCHEDULE_WEB_URL` (по умолчанию `https://schedule-ineb.vercel.app`).
 
@@ -248,6 +251,7 @@ Zamzar API → конвертация в PDF (или fallback на Excel)
 | `PDF_CACHE` | `pdf_<name>` | Кэш PDF (TTL 7 дней) |
 | `RATE_LIMIT_STORAGE` | `rate_limit_<id>` | (не используется) |
 | `ADMIN_STORAGE` | `blocked_list`, `pdf_api_enabled` | Состояние админ-панели |
+| `SCREENSHOT_CACHE` | `shot_v1_<hash>` | Кэш PNG/JPEG скриншотов расписания (TTL 14 дней, ключ включает версию расписания) |
 
 ## 🔒 Безопасность
 

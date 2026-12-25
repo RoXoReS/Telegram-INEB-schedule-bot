@@ -1,7 +1,7 @@
 import { UserStorage, GroupStorage, ScheduleStorage } from './storage.js';
 import { getScheduleType, shouldNotifyForFile } from './schedule-utils.js';
 import { parseEducationType, escapeHtml } from './utils.js';
-import { fetchScheduleScreenshot } from './screenshot.js';
+import { fetchScheduleScreenshots, getScheduleCacheVersion } from './screenshot.js';
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 const MAX_SEND_ATTEMPTS = 4;
@@ -218,6 +218,45 @@ export async function broadcastNewSchedule(env, file, isUpdate = false, options 
             return { sentCount: 0, total: 0, failed: [], error: `Не удалось определить тип образования из файла: ${file.fileName}` };
         }
 
+        let storedScheduleMetadata = null;
+        try {
+            const rawMetadata = await env?.METADATA_STORAGE?.get?.(file.fileName);
+            if (rawMetadata) {
+                if (typeof rawMetadata === 'string') {
+                    const parsed = JSON.parse(rawMetadata);
+                    if (parsed && typeof parsed === 'object') {
+                        storedScheduleMetadata = parsed;
+                    }
+                } else if (typeof rawMetadata === 'object') {
+                    storedScheduleMetadata = rawMetadata;
+                }
+            }
+        } catch (error) {
+            console.warn(`⚠️ Failed to read metadata for schedule version: ${file.fileName}`, error?.message || error);
+        }
+
+        let scheduleFileBuffer = file.fileBuffer ?? null;
+        if (!scheduleFileBuffer && typeof scheduleStorage.getSchedule === 'function') {
+            try {
+                const storedSchedule = await scheduleStorage.getSchedule(file.fileName);
+                if (storedSchedule?.file) {
+                    scheduleFileBuffer = storedSchedule.file;
+                }
+            } catch (error) {
+                console.warn(`⚠️ Failed to load schedule file for versioning: ${file.fileName}`, error?.message || error);
+            }
+        }
+
+        const scheduleVersion = getScheduleCacheVersion({
+            ...file,
+            fileBuffer: scheduleFileBuffer ?? file.fileBuffer,
+            fileName: file.fileName,
+            metadata: {
+                ...(file.metadata && typeof file.metadata === 'object' ? file.metadata : {}),
+                ...(storedScheduleMetadata || {})
+            }
+        });
+
         console.log(`📨 Broadcasting schedule: ${file.fileName}, type: ${educationType}, isUpdate: ${isUpdate}${isTestBroadcast ? ', TEST MODE' : ''}`);
 
         const recipients = [];
@@ -371,15 +410,16 @@ export async function broadcastNewSchedule(env, file, isUpdate = false, options 
             }
         };
 
-        const getScheduleScreenshot = (selectedGroup) => {
+        const getScheduleScreenshots = (selectedGroup) => {
             const cacheKey = selectedGroup || '__default__';
             if (!screenshotCache.has(cacheKey)) {
                 const screenshotPromise = new Promise(resolve => {
                     screenshotQueue.push({
-                        task: () => fetchScheduleScreenshot(env, {
+                        task: () => fetchScheduleScreenshots(env, {
                             educationType,
                             week: webWeek,
-                            group: selectedGroup
+                            group: selectedGroup,
+                            scheduleVersion
                         }),
                         resolve
                     });
@@ -395,24 +435,47 @@ export async function broadcastNewSchedule(env, file, isUpdate = false, options 
             try {
                 if (screenshotEnabled) {
                     try {
-                        const screenshot = await getScheduleScreenshot(selectedGroup);
-                        if (screenshot?.buffer && screenshot.buffer.byteLength >= 1000) {
-                            const caption = selectedGroup
-                                ? `${broadcastMessage}\n👥 Группа: <b>${escapeHtml(selectedGroup)}</b>`
-                                : broadcastMessage;
-                            const extension = screenshot.extension || 'png';
-                            const success = await telegramSender.sendPhoto(
-                                chatId,
-                                screenshot.buffer,
-                                `schedule_${webWeek}.${extension}`,
-                                caption,
-                                screenshot.contentType || (extension === 'jpg' ? 'image/jpeg' : 'image/png')
-                            );
-                            if (success) {
-                                console.log(`✅ Screenshot sent to ${chatId}: ${file.fileName} (group: ${selectedGroup || 'default'})`);
+                        const screenshots = await getScheduleScreenshots(selectedGroup);
+                        if (
+                            Array.isArray(screenshots) &&
+                            screenshots.length > 0 &&
+                            screenshots.every(image => image?.buffer && image.buffer.byteLength >= 1000)
+                        ) {
+                            const totalParts = screenshots.length;
+                            const groupCaption = selectedGroup
+                                ? `\n👥 Группа: <b>${escapeHtml(selectedGroup)}</b>`
+                                : '';
+                            let allPartsSent = true;
+
+                            for (let index = 0; index < totalParts; index++) {
+                                const screenshot = screenshots[index];
+                                const partNumber = index + 1;
+                                let caption = `${broadcastMessage}${groupCaption}`;
+                                if (totalParts > 1) {
+                                    caption += `\n📄 Часть ${partNumber}/${totalParts}`;
+                                }
+                                const extension = screenshot.extension || 'png';
+                                const fileName = totalParts > 1
+                                    ? `schedule_${webWeek}_part${partNumber}.${extension}`
+                                    : `schedule_${webWeek}.${extension}`;
+                                const success = await telegramSender.sendPhoto(
+                                    chatId,
+                                    screenshot.buffer,
+                                    fileName,
+                                    caption,
+                                    screenshot.contentType || (extension === 'jpg' ? 'image/jpeg' : 'image/png')
+                                );
+                                if (!success) {
+                                    console.warn(`⚠️ Screenshot send failed for ${chatId} (part ${partNumber}/${totalParts}), falling back to document: ${file.fileName}`);
+                                    allPartsSent = false;
+                                    break;
+                                }
+                            }
+
+                            if (allPartsSent) {
+                                console.log(`✅ Screenshot sent to ${chatId}: ${file.fileName} (${totalParts} part(s), group: ${selectedGroup || 'default'})`);
                                 return true;
                             }
-                            console.warn(`⚠️ Screenshot send failed for ${chatId}, falling back to document: ${file.fileName}`);
                         } else {
                             console.warn(`⚠️ Screenshot unavailable for ${chatId}, falling back to document: ${file.fileName}`);
                         }
