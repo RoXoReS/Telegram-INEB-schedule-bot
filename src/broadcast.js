@@ -475,7 +475,7 @@ export async function broadcastNewSchedule(env, file, isUpdate = false, options 
                                         buffer: screenshot.buffer,
                                         contentType: screenshot.contentType || (extension === 'jpg' ? 'image/jpeg' : 'image/png'),
                                         fileName: `schedule_${webWeek}_part${partNumber}.${extension}`,
-                                        caption: `${broadcastMessage}${groupCaption}\n📄 Часть ${partNumber}/${totalParts}`
+                                        caption: `${broadcastMessage}${groupCaption}`
                                     };
                                 });
                                 const success = await telegramSender.sendPhotoAlbum(chatId, photos);
