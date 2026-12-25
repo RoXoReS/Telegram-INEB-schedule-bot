@@ -1,5 +1,6 @@
 import { parseEducationType, getWeekStart, getWeekEnd, escapeHtml } from './utils.js';
 import { fetchScheduleGroups, fetchScheduleScreenshots, getScheduleCacheVersion } from './screenshot.js';
+import { sendTelegramPhotoAlbum } from './telegram-media.js';
 import { 
     getScheduleType, 
     extractDatesFromFileName, 
@@ -655,28 +656,34 @@ export class TelegramHandlers {
                 ? `\n👥 Группа: <b>${escapeHtml(entity.selected_group)}</b>`
                 : '';
 
-            for (let index = 0; index < totalParts; index++) {
-                const image = screenshots[index];
-                const partNumber = index + 1;
-                let screenshotCaption = `${caption}${groupCaption}`;
-                if (totalParts > 1) {
-                    screenshotCaption += `\n📄 Часть ${partNumber}/${totalParts}`;
-                }
-
+            if (totalParts === 1) {
+                const image = screenshots[0];
                 const extension = image.extension || 'png';
-                const fileName = totalParts > 1
-                    ? `schedule_${week}_part${partNumber}.${extension}`
-                    : `schedule_${week}.${extension}`;
                 const success = await this.sendPhoto(
                     chatId,
                     image.buffer,
-                    fileName,
-                    screenshotCaption,
+                    `schedule_${week}.${extension}`,
+                    `${caption}${groupCaption}`,
                     image.contentType || (extension === 'jpg' ? 'image/jpeg' : 'image/png')
                 );
-
                 if (!success) {
-                    console.warn(`⚠️ Experimental screenshot sendPhoto failed (part ${partNumber}/${totalParts}), falling back to document`);
+                    console.warn('⚠️ Experimental screenshot sendPhoto failed, falling back to document');
+                    return false;
+                }
+            } else {
+                const photos = screenshots.map((image, index) => {
+                    const partNumber = index + 1;
+                    const extension = image.extension || 'png';
+                    return {
+                        buffer: image.buffer,
+                        contentType: image.contentType || (extension === 'jpg' ? 'image/jpeg' : 'image/png'),
+                        fileName: `schedule_${week}_part${partNumber}.${extension}`,
+                        caption: `${caption}${groupCaption}\n📄 Часть ${partNumber}/${totalParts}`
+                    };
+                });
+                const success = await this.sendPhotoAlbum(chatId, photos);
+                if (!success) {
+                    console.warn('⚠️ Experimental screenshot sendMediaGroup failed, falling back to document');
                     return false;
                 }
             }
@@ -723,6 +730,10 @@ export class TelegramHandlers {
             console.error('💥 Error sending photo:', error);
             return false;
         }
+    }
+
+    async sendPhotoAlbum(chatId, photos) {
+        return sendTelegramPhotoAlbum(this.botToken, chatId, photos);
     }
 
     async sendScheduleAsPDF(chatId, scheduleFileName, caption = '', statusMessageId = null) {

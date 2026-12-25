@@ -2,6 +2,7 @@ import { UserStorage, GroupStorage, ScheduleStorage } from './storage.js';
 import { getScheduleType, shouldNotifyForFile } from './schedule-utils.js';
 import { parseEducationType, escapeHtml } from './utils.js';
 import { fetchScheduleScreenshots, getScheduleCacheVersion } from './screenshot.js';
+import { sendTelegramPhotoAlbum } from './telegram-media.js';
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 const MAX_SEND_ATTEMPTS = 4;
@@ -41,6 +42,10 @@ class SimpleTelegramSender {
             console.error('Error sending message:', error);
             return null;
         }
+    }
+
+    async sendPhotoAlbum(chatId, photos) {
+        return sendTelegramPhotoAlbum(this.botToken, chatId, photos);
     }
 
     async sendDocument(chatId, documentBuffer, fileName, caption = '') {
@@ -445,36 +450,40 @@ export async function broadcastNewSchedule(env, file, isUpdate = false, options 
                             const groupCaption = selectedGroup
                                 ? `\n👥 Группа: <b>${escapeHtml(selectedGroup)}</b>`
                                 : '';
-                            let allPartsSent = true;
 
-                            for (let index = 0; index < totalParts; index++) {
-                                const screenshot = screenshots[index];
-                                const partNumber = index + 1;
-                                let caption = `${broadcastMessage}${groupCaption}`;
-                                if (totalParts > 1) {
-                                    caption += `\n📄 Часть ${partNumber}/${totalParts}`;
-                                }
+                            if (totalParts === 1) {
+                                const screenshot = screenshots[0];
                                 const extension = screenshot.extension || 'png';
-                                const fileName = totalParts > 1
-                                    ? `schedule_${webWeek}_part${partNumber}.${extension}`
-                                    : `schedule_${webWeek}.${extension}`;
+                                const fileName = `schedule_${webWeek}.${extension}`;
                                 const success = await telegramSender.sendPhoto(
                                     chatId,
                                     screenshot.buffer,
                                     fileName,
-                                    caption,
+                                    `${broadcastMessage}${groupCaption}`,
                                     screenshot.contentType || (extension === 'jpg' ? 'image/jpeg' : 'image/png')
                                 );
-                                if (!success) {
-                                    console.warn(`⚠️ Screenshot send failed for ${chatId} (part ${partNumber}/${totalParts}), falling back to document: ${file.fileName}`);
-                                    allPartsSent = false;
-                                    break;
+                                if (success) {
+                                    console.log(`✅ Screenshot sent to ${chatId}: ${file.fileName} (1 part, group: ${selectedGroup || 'default'})`);
+                                    return true;
                                 }
-                            }
-
-                            if (allPartsSent) {
-                                console.log(`✅ Screenshot sent to ${chatId}: ${file.fileName} (${totalParts} part(s), group: ${selectedGroup || 'default'})`);
-                                return true;
+                                console.warn(`⚠️ Screenshot send failed for ${chatId}, falling back to document: ${file.fileName}`);
+                            } else {
+                                const photos = screenshots.map((screenshot, index) => {
+                                    const partNumber = index + 1;
+                                    const extension = screenshot.extension || 'png';
+                                    return {
+                                        buffer: screenshot.buffer,
+                                        contentType: screenshot.contentType || (extension === 'jpg' ? 'image/jpeg' : 'image/png'),
+                                        fileName: `schedule_${webWeek}_part${partNumber}.${extension}`,
+                                        caption: `${broadcastMessage}${groupCaption}\n📄 Часть ${partNumber}/${totalParts}`
+                                    };
+                                });
+                                const success = await telegramSender.sendPhotoAlbum(chatId, photos);
+                                if (success) {
+                                    console.log(`✅ Screenshot album sent to ${chatId}: ${file.fileName} (${totalParts} part(s), group: ${selectedGroup || 'default'})`);
+                                    return true;
+                                }
+                                console.warn(`⚠️ Screenshot media group send failed for ${chatId}, falling back to document: ${file.fileName}`);
                             }
                         } else {
                             console.warn(`⚠️ Screenshot unavailable for ${chatId}, falling back to document: ${file.fileName}`);
