@@ -1,6 +1,6 @@
 import { UserStorage, GroupStorage, ScheduleStorage } from './storage.js';
 import { TelegramHandlers } from './telegram-handlers.js';
-import { VKAPI } from './vk-api.js';
+import { VKClient } from './vk-api.js';
 import { PDFConverter } from './pdf-converter.js';
 import { CronRateLimiter } from './memory-rate-limiter.js';
 import { AdminPanel } from './admin.js';
@@ -278,7 +278,7 @@ async function checkForUpdates(env) {
             return;
         }
 
-        const vk = new VKAPI(env.VK_TOKEN);
+        const vk = new VKClient(env.VK_TOKEN);
         const scheduleStorage = new ScheduleStorage(env);
         
         let files;

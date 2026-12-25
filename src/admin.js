@@ -956,9 +956,9 @@ ${failed > 0 ? '⚠️ <i>Некоторые файлы не удалось ко
                 return;
             }
 
-            // Импортируем VKAPI
-            const { VKAPI } = await import('./vk-api.js');
-            const vk = new VKAPI(this.env.VK_TOKEN);
+            // Импортируем VKClient
+            const { VKClient } = await import('./vk-api.js');
+            const vk = new VKClient(this.env.VK_TOKEN);
             
             // Получаем закрепленный пост
             await this.sendMessage(chatId, '📋 Получаю закрепленный пост...');
