@@ -1105,7 +1105,7 @@ ${failed > 0 ? '⚠️ <i>Некоторые файлы не удалось ко
 
             // Очищаем старые расписания
             await this.sendMessage(chatId, '🗑️ Очищаю старые расписания...');
-            const deletedCount = await this.scheduleStorage.deleteOldSchedules();
+            const { deletedSchedules, deletedMetadata } = await this.scheduleStorage.deleteOldSchedules();
 
             const resultMessage = `
 <b>✅ Проверка обновлений завершена</b>
@@ -1115,7 +1115,8 @@ ${failed > 0 ? '⚠️ <i>Некоторые файлы не удалось ко
 • Новых файлов: ${incompleteFilesCount}
 • Обновленных файлов: ${updatedFilesCount}
 • Уже существующих: ${existingFilesCount}
-• Удалено старых: ${deletedCount}
+• Удалено старых расписаний: ${deletedSchedules}
+• Удалено старых метаданных: ${deletedMetadata}
 
 ${incompleteFilesCount > 0 ? `🔄 <b>Восстановленные файлы (неполные данные):</b>\n${incompleteFilesList.map(file => `• ${file}`).join('\n')}\n\n` : ''}
 ${updatedFilesCount > 0 ? `🔄 <b>Обновленные файлов:</b>\n${updatedFilesList.map(file => `• ${file}`).join('\n')}\n\n` : ''}
@@ -1198,11 +1199,12 @@ ${incompleteFilesCount === 0 && updatedFilesCount === 0 ? '📝 Новых и о
         try {
             await this.sendMessage(chatId, '🗑️ Запускаю очистку старых данных...');
             
-            const deletedCount = await this.scheduleStorage.deleteOldSchedules();
+            const { deletedSchedules, deletedMetadata } = await this.scheduleStorage.deleteOldSchedules();
             
             await this.sendMessage(chatId, 
                 `✅ Очистка завершена\n\n` +
-                `Удалено расписаний старше 14 дней: ${deletedCount}\n` +
+                `Удалено расписаний старше 14 дней: ${deletedSchedules}\n` +
+                `Удалено метаданных старше 14 дней: ${deletedMetadata}\n` +
                 `Текущее время: ${new Date().toLocaleString('ru-RU')}`
             );
             

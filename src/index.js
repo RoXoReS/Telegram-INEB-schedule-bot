@@ -34,8 +34,8 @@ async function handleRequest(request, env, ctx) {
 
     if (path === '/cleanup-old-schedules' && request.method === 'POST') {
         const scheduleStorage = new ScheduleStorage(env);
-        const deletedCount = await scheduleStorage.deleteOldSchedules();
-        return new Response(`Очистка старых расписаний завершена. Удалено: ${deletedCount}`, {
+        const { deletedSchedules, deletedMetadata } = await scheduleStorage.deleteOldSchedules();
+        return new Response(`Очистка старых расписаний завершена. Удалено расписаний: ${deletedSchedules}, метаданных: ${deletedMetadata}`, {
             headers: { 'Content-Type': 'text/plain' }
         });
     }
@@ -502,9 +502,9 @@ async function startupTasks(env) {
 async function cleanupOldSchedules(env) {
     try {
         const scheduleStorage = new ScheduleStorage(env);
-        const deletedCount = await scheduleStorage.deleteOldSchedules();
-        if (deletedCount > 0) {
-            console.log(`🗑️ Deleted ${deletedCount} old schedule files (older than 14 days)`);
+        const { deletedSchedules, deletedMetadata } = await scheduleStorage.deleteOldSchedules();
+        if (deletedSchedules > 0 || deletedMetadata > 0) {
+            console.log(`🗑️ Deleted ${deletedSchedules} old schedule files and ${deletedMetadata} old metadata entries (older than 14 days)`);
         }
     } catch (error) {
         console.error('Error cleaning up old schedules:', error);

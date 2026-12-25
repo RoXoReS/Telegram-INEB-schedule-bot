@@ -31,6 +31,39 @@ async function listAllKeys(storage) {
     return keys;
 }
 
+const SCHEDULE_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000; // 14 дней
+
+// Определяет дату, по которой проверяется возраст расписания/метаданных
+function getScheduleReferenceDate(fileName, metadata) {
+    const dateCandidates = [
+        metadata?.saved_at,
+        metadata?.downloaded_at,
+        metadata?.comment_date,
+        metadata?.commentDate,
+        metadata?.date
+    ];
+
+    for (const value of dateCandidates) {
+        if (!value) continue;
+        const date = new Date(value);
+        if (!isNaN(date.getTime())) return date;
+    }
+
+    // Если дат в метаданных нет, берём последнюю дату из имени файла
+    const dateMatches = [...String(fileName).matchAll(/(\d{1,2})[._](\d{1,2})[._](\d{4})/g)];
+    if (dateMatches.length > 0) {
+        const lastMatch = dateMatches[dateMatches.length - 1];
+        return new Date(
+            Number(lastMatch[3]),
+            Number(lastMatch[2]) - 1,
+            Number(lastMatch[1]),
+            23, 59, 59, 999
+        );
+    }
+
+    return null;
+}
+
 function parseIdFromKey(keyName, prefix) {
     const raw = keyName.slice(prefix.length);
     return /^-?\d+$/.test(raw) ? Number(raw) : raw;
@@ -457,11 +490,11 @@ export class ScheduleStorage {
     }
 
     async deleteOldSchedules() {
+        const now = new Date();
+        let deletedSchedules = 0;
+
         try {
             const keys = await listAllKeys(this.storage);
-            const now = new Date();
-            const maxAgeMs = 14 * 24 * 60 * 60 * 1000; // 14 дней
-            let deletedCount = 0;
 
             for (const key of keys) {
                 if (!key.name.startsWith('file_')) continue;
@@ -469,44 +502,79 @@ export class ScheduleStorage {
                 const fileName = key.name.slice('file_'.length);
                 try {
                     const metadataRaw = await this.metadata.get(fileName);
-                    const metadata = metadataRaw ? JSON.parse(metadataRaw) : null;
-                    const savedDateValue = metadata?.saved_at || metadata?.downloaded_at || metadata?.comment_date;
-
-                    let referenceDate = savedDateValue ? new Date(savedDateValue) : null;
-                    if (!referenceDate || isNaN(referenceDate.getTime())) {
-                        const dateMatches = [...fileName.matchAll(/(\d{1,2})[._](\d{1,2})[._](\d{4})/g)];
-                        if (dateMatches.length > 0) {
-                            const lastMatch = dateMatches[dateMatches.length - 1];
-                            referenceDate = new Date(
-                                Number(lastMatch[3]),
-                                Number(lastMatch[2]) - 1,
-                                Number(lastMatch[1]),
-                                23, 59, 59, 999
-                            );
+                    let metadata = null;
+                    if (metadataRaw) {
+                        try {
+                            metadata = JSON.parse(metadataRaw);
+                        } catch (parseError) {
+                            console.error(`Error parsing metadata for ${fileName}:`, parseError);
                         }
                     }
 
+                    const referenceDate = getScheduleReferenceDate(fileName, metadata);
                     if (!referenceDate || isNaN(referenceDate.getTime())) {
                         continue;
                     }
 
-                    if (now.getTime() - referenceDate.getTime() > maxAgeMs) {
+                    if (now.getTime() - referenceDate.getTime() > SCHEDULE_MAX_AGE_MS) {
                         await this.storage.delete(key.name);
                         await this.metadata.delete(fileName);
                         await this.pdfCache.deletePDF(fileName);
-                        deletedCount++;
+                        deletedSchedules++;
                         console.log(`Deleted old schedule: ${fileName}`);
                     }
                 } catch (fileError) {
                     console.error(`Error cleaning up schedule ${fileName}:`, fileError);
                 }
             }
-
-            return deletedCount;
         } catch (error) {
             console.error('Error deleting old schedules:', error);
-            return 0;
         }
+
+        const deletedMetadata = await this.deleteOldMetadata();
+
+        return { deletedSchedules, deletedMetadata };
+    }
+
+    async deleteOldMetadata() {
+        const now = new Date();
+        let deletedMetadata = 0;
+
+        try {
+            const keys = await listAllKeys(this.metadata);
+
+            for (const key of keys) {
+                try {
+                    const metadataRaw = await this.metadata.get(key.name);
+                    let metadata = null;
+                    if (metadataRaw) {
+                        try {
+                            metadata = JSON.parse(metadataRaw);
+                        } catch (parseError) {
+                            console.error(`Error parsing metadata for ${key.name}:`, parseError);
+                        }
+                    }
+
+                    const referenceDate = getScheduleReferenceDate(key.name, metadata);
+                    if (!referenceDate || isNaN(referenceDate.getTime())) {
+                        continue;
+                    }
+
+                    if (now.getTime() - referenceDate.getTime() > SCHEDULE_MAX_AGE_MS) {
+                        await this.metadata.delete(key.name);
+                        await this.pdfCache.deletePDF(key.name);
+                        deletedMetadata++;
+                        console.log(`Deleted old metadata: ${key.name}`);
+                    }
+                } catch (metadataError) {
+                    console.error(`Error cleaning up metadata ${key.name}:`, metadataError);
+                }
+            }
+        } catch (error) {
+            console.error('Error deleting old metadata:', error);
+        }
+
+        return deletedMetadata;
     }
 
     async deleteAllSchedules() {
