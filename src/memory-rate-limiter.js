@@ -28,7 +28,7 @@ export class CronRateLimiter {
         // Для групп - только определенные команды
         const botCommands = [
             'расписание', 'schedule',
-            'настройк', 'setup', 'settings',
+            'setup', 'settings',
             'start', 'help', 'admin'
         ];
         

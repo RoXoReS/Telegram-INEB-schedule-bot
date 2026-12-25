@@ -11,6 +11,37 @@ import { parseEducationType } from './utils.js';
 // Глобальная переменная для лимитера (будет пересоздаваться при холодном старте)
 let rateLimiter = null;
 
+// Публичные команды для меню Telegram (без админских команд)
+const PUBLIC_BOT_COMMANDS = [
+    { command: 'start', description: 'Запустить бота' },
+    { command: 'help', description: 'Помощь по боту' },
+    { command: 'setup', description: 'Настройки бота' }
+];
+
+async function registerBotCommands(env) {
+    if (!env.BOT_TOKEN) return false;
+
+    try {
+        const response = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/setMyCommands`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ commands: PUBLIC_BOT_COMMANDS })
+        });
+
+        const data = await response.json().catch(() => null);
+        if (!response.ok || !data?.ok) {
+            console.error('❌ Не удалось обновить меню команд:', data?.description || response.status);
+            return false;
+        }
+
+        console.log('✅ Меню команд бота обновлено');
+        return true;
+    } catch (error) {
+        console.error('Error setting bot commands:', error);
+        return false;
+    }
+}
+
 async function handleRequest(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
@@ -225,8 +256,12 @@ async function handleTelegramUpdate(request, env, ctx) {
                 await handlers.handleHelp(chatId, chatType);
             } else if (text.startsWith('/settings')) {
                 await handlers.handleSettings(chatId, userId, chatType);
-            } else if (text.startsWith('/setup') && chatType !== 'private') {
-                await handlers.handleGroupSetup(chatId, userId, chatType);
+            } else if (text.startsWith('/setup')) {
+                if (chatType === 'private') {
+                    await handlers.handleSettings(chatId, userId, chatType);
+                } else {
+                    await handlers.handleGroupSetup(chatId, userId, chatType);
+                }
             } else {
                 // Остальные сообщения - только если это команда бота
                 if (rateLimiter.isBotCommand(text, chatType)) {
@@ -429,6 +464,8 @@ async function cleanupOldCachedFiles(scheduleStorage, newFileName) {
 async function startupTasks(env) {
     try {
         console.log('🚀 Выполняю стартовые задачи...');
+
+        await registerBotCommands(env);
         
         const adminPanel = new AdminPanel(env, 
             new UserStorage(env), 

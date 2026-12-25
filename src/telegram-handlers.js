@@ -227,7 +227,7 @@ export class TelegramHandlers {
                 if (lowerText.includes('расписание')) {
                     await this.handleGroupScheduleRequest(chatId, userId, lowerText);
                     return;
-                } else if (lowerText.includes('настройк') || lowerText === '/setup' || lowerText === '/start') {
+                } else if (lowerText === '/setup' || lowerText === '/start') {
                     await this.showGroupSetup(chatId, userId);
                     return;
                 } else if (lowerText.includes('помощь') || lowerText === '/help') {
@@ -248,7 +248,7 @@ export class TelegramHandlers {
                     await this.handleStart(chatId, userId, 'Пользователь', chatType);
                 } else if (text.includes('/help') || lowerText.includes('помощь')) {
                     await this.handleHelp(chatId, chatType);
-                } else if (text.includes('/settings') || lowerText.includes('настройк')) {
+                } else if (text.includes('/settings') || text.startsWith('/setup') || lowerText.includes('настройк')) {
                     await this.handleSettings(chatId, userId, chatType);
                 } else if (text === '📅 Текущая неделя') {
                     await this.sendCurrentWeekSchedule(chatId, entity, chatType);
