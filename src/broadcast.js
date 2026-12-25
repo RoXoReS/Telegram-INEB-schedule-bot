@@ -107,17 +107,12 @@ function getSchedulePeriodInfo(fileName) {
             const endDate = new Date(endYear, endMonth - 1, endDay);
             
             if (!isNaN(startDate.getTime()) && !isNaN(endDate.getTime()) && startDate <= endDate) {
-                // Корректируем время для московского часового пояса (+3 часа)
-                const moscowOffset = 3 * 60 * 60 * 1000;
-                const startDateMoscow = new Date(startDate.getTime() + moscowOffset);
-                const endDateMoscow = new Date(endDate.getTime() + moscowOffset);
-                
-                const startStr = startDateMoscow.toLocaleDateString('ru-RU', {
+                const startStr = startDate.toLocaleDateString('ru-RU', {
                     day: '2-digit',
                     month: '2-digit',
                     year: 'numeric'
                 });
-                const endStr = endDateMoscow.toLocaleDateString('ru-RU', {
+                const endStr = endDate.toLocaleDateString('ru-RU', {
                     day: '2-digit',
                     month: '2-digit',
                     year: 'numeric'
@@ -219,7 +214,7 @@ export async function broadcastNewSchedule(env, file, isUpdate = false) {
                         chatId, 
                         scheduleData.file, 
                         file.fileName,
-                        broadcastMessage + '\n\n⚠️ <i>Используется оригинальный Excel файл</i>'
+                        broadcastMessage
                     );
                     
                     if (success) {

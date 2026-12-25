@@ -1,4 +1,4 @@
-import { parseEducationType, getWeekStart, getWeekEnd } from './utils.js';
+import { parseEducationType, getWeekStart, getWeekEnd, escapeHtml } from './utils.js';
 import { 
     getScheduleType, 
     extractDatesFromFileName, 
@@ -328,9 +328,13 @@ export class TelegramHandlers {
     }
 
 
-    async sendCurrentWeekSchedule(chatId, entity, chatType) {
+    async sendCurrentWeekSchedule(chatId, entity, chatType, statusMessageId = null) {
+        let statusId = statusMessageId;
         try {
-            await this.sendMessage(chatId, '📅 Ищу расписание на текущую неделю...');
+            if (!statusId) {
+                const statusMessage = await this.sendMessage(chatId, '📅 Ищу расписание на текущую неделю...');
+                statusId = statusMessage?.result?.message_id ?? null;
+            }
             
             const schedules = await this.scheduleStorage.getAllSchedules();
             const educationType = entity.education_type || 'СПО';
@@ -339,21 +343,25 @@ export class TelegramHandlers {
             
             if (currentSchedule) {
                 const periodInfo = this.getSchedulePeriodInfo(currentSchedule.fileName);
-                const caption = `<b>${periodInfo}</b>\n🎓 <b>Тип образования:</b> ${educationType}\n📋 ${currentSchedule.fileName}`;
-                await this.sendScheduleAsPDF(chatId, currentSchedule.fileName, caption);
+                const caption = this.buildScheduleCaption(periodInfo, 'текущая', currentSchedule.fileName);
+                await this.sendScheduleAsPDF(chatId, currentSchedule.fileName, caption, statusId);
             } else {
-                await this.sendMessage(chatId, `❌ Не найдено расписание на текущую неделю для ${educationType}.`);
+                await this.editOrSendMessage(chatId, statusId, `❌ Не найдено расписание на текущую неделю для ${educationType}.`);
             }
             
         } catch (error) {
             console.error('Error sending current week schedule:', error);
-            await this.sendMessage(chatId, '❌ Ошибка при получении расписания.');
+            await this.editOrSendMessage(chatId, statusId, '❌ Ошибка при получении расписания.');
         }
     }
 
-    async sendNextWeekSchedule(chatId, entity, chatType) {
+    async sendNextWeekSchedule(chatId, entity, chatType, statusMessageId = null) {
+        let statusId = statusMessageId;
         try {
-            await this.sendMessage(chatId, '📅 Ищу расписание на следующую неделю...');
+            if (!statusId) {
+                const statusMessage = await this.sendMessage(chatId, '📅 Ищу расписание на следующую неделю...');
+                statusId = statusMessage?.result?.message_id ?? null;
+            }
             
             const schedules = await this.scheduleStorage.getAllSchedules();
             const educationType = entity.education_type || 'СПО';
@@ -362,21 +370,23 @@ export class TelegramHandlers {
             
             if (nextSchedule) {
                 const periodInfo = this.getSchedulePeriodInfo(nextSchedule.fileName);
-                const caption = `<b>${periodInfo}</b>\n🎓 <b>Тип образования:</b> ${educationType}\n📋 ${nextSchedule.fileName}`;
-                await this.sendScheduleAsPDF(chatId, nextSchedule.fileName, caption);
+                const caption = this.buildScheduleCaption(periodInfo, 'следующая', nextSchedule.fileName);
+                await this.sendScheduleAsPDF(chatId, nextSchedule.fileName, caption, statusId);
             } else {
-                await this.sendMessage(chatId, `❌ Не найдено расписание на следующую неделю для ${educationType}.`);
+                await this.editOrSendMessage(chatId, statusId, `❌ Не найдено расписание на следующую неделю для ${educationType}.`);
             }
             
         } catch (error) {
             console.error('Error sending next week schedule:', error);
-            await this.sendMessage(chatId, '❌ Ошибка при получении расписания.');
+            await this.editOrSendMessage(chatId, statusId, '❌ Ошибка при получении расписания.');
         }
     }
 
     async sendGroupSchedule(chatId, groupSettings, weekOffset) {
+        let statusMessageId = null;
         try {
-            await this.sendMessage(chatId, '📅 Ищу расписание...');
+            const statusMessage = await this.sendMessage(chatId, '📅 Ищу расписание...');
+            statusMessageId = statusMessage?.result?.message_id ?? null;
             
             const schedules = await this.scheduleStorage.getAllSchedules();
             const educationType = groupSettings.education_type || 'СПО';
@@ -387,21 +397,28 @@ export class TelegramHandlers {
             
             if (schedule) {
                 const periodInfo = this.getSchedulePeriodInfo(schedule.fileName);
-                const weekText = weekOffset === 0 ? 'текущую' : 'следующую';
-                const caption = `<b>${periodInfo}</b>\n📅 Неделя: ${weekText}\n📋 ${schedule.fileName}\n\n<i>Подгрузка расписания автоматизирована и проверяет актуальность каждые 10 минут!</i>`;
-                await this.sendScheduleAsPDF(chatId, schedule.fileName, caption);
+                const weekText = weekOffset === 0 ? 'текущая' : 'следующая';
+                const caption = this.buildScheduleCaption(periodInfo, weekText, schedule.fileName);
+                await this.sendScheduleAsPDF(chatId, schedule.fileName, caption, statusMessageId);
             } else {
                 const weekText = weekOffset === 0 ? 'текущую' : 'следующую';
-                await this.sendMessage(chatId, `❌ Не найдено расписание на ${weekText} неделю для ${educationType}.`);
+                await this.editOrSendMessage(chatId, statusMessageId, `❌ Не найдено расписание на ${weekText} неделю для ${educationType}.`);
             }
             
         } catch (error) {
             console.error('Error sending group schedule:', error);
-            await this.sendMessage(chatId, '❌ Ошибка при получении расписания.');
+            await this.editOrSendMessage(chatId, statusMessageId, '❌ Ошибка при получении расписания.');
         }
     }
 
-    async sendScheduleAsPDF(chatId, scheduleFileName, caption = '') {
+    buildScheduleCaption(periodInfo, weekText, fileName) {
+        return `🗓️ <b>${escapeHtml(periodInfo)}</b>\n` +
+            `📅 Неделя ${escapeHtml(weekText)}\n\n` +
+            `  ━━━━━━━━━━━━━━\n` +
+            `  <i>${escapeHtml(fileName)}</i>`;
+    }
+
+    async sendScheduleAsPDF(chatId, scheduleFileName, caption = '', statusMessageId = null) {
         try {
             const adminPanel = this.adminPanel;
             let usePDF = true;
@@ -476,6 +493,9 @@ export class TelegramHandlers {
                         const success = await this.sendDocument(chatId, pdfBuffer, pdfFileName, caption);
                         if (success) {
                             console.log(`📨 PDF sent successfully: ${scheduleFileName}`);
+                            if (statusMessageId) {
+                                await this.deleteMessage(chatId, statusMessageId);
+                            }
                             return true;
                         } else {
                             // Если отправка не удалась, переключаемся на Excel
@@ -493,13 +513,17 @@ export class TelegramHandlers {
             if (!usePDF) {
                 const scheduleData = await this.scheduleStorage.getSchedule(scheduleFileName);
                 if (scheduleData && scheduleData.file) {
-                    await this.sendDocument(chatId, scheduleData.file, scheduleFileName, 
-                        caption + '\n\n⚠️ <i>Используется оригинальный Excel файл (PDF конвертация временно недоступна)</i>');
-                    return true;
+                    const success = await this.sendDocument(chatId, scheduleData.file, scheduleFileName, caption);
+                    if (success) {
+                        if (statusMessageId) {
+                            await this.deleteMessage(chatId, statusMessageId);
+                        }
+                        return true;
+                    }
                 }
             }
             
-            await this.sendMessage(chatId, '❌ Не удалось получить расписание. Попробуйте позже.');
+            await this.editOrSendMessage(chatId, statusMessageId, '❌ Не удалось получить расписание. Попробуйте позже.');
             return false;
             
         } catch (error) {
@@ -508,15 +532,19 @@ export class TelegramHandlers {
             try {
                 const scheduleData = await this.scheduleStorage.getSchedule(scheduleFileName);
                 if (scheduleData && scheduleData.file) {
-                    await this.sendDocument(chatId, scheduleData.file, scheduleFileName, 
-                        caption + '\n\n⚠️ <i>Используется оригинальный Excel файл (ошибка конвертации)</i>');
-                    return true;
+                    const success = await this.sendDocument(chatId, scheduleData.file, scheduleFileName, caption);
+                    if (success) {
+                        if (statusMessageId) {
+                            await this.deleteMessage(chatId, statusMessageId);
+                        }
+                        return true;
+                    }
                 }
             } catch (fallbackError) {
                 console.error('💥 Fallback also failed:', fallbackError);
             }
             
-            await this.sendMessage(chatId, '❌ Ошибка при отправке расписания.');
+            await this.editOrSendMessage(chatId, statusMessageId, '❌ Ошибка при отправке расписания.');
             return false;
         }
     }
@@ -570,7 +598,7 @@ export class TelegramHandlers {
                     const entity = await this.ensureUserExists(userId, chatType);
                     if (entity) {
                         await this.editMessageText(chatId, messageId, '📅 Ищу расписание на текущую неделю...');
-                        await this.sendCurrentWeekSchedule(chatId, entity, chatType);
+                        await this.sendCurrentWeekSchedule(chatId, entity, chatType, messageId);
                     }
                 }
                 
@@ -579,7 +607,7 @@ export class TelegramHandlers {
                     const entity = await this.ensureUserExists(userId, chatType);
                     if (entity) {
                         await this.editMessageText(chatId, messageId, '📅 Ищу расписание на следующую неделю...');
-                        await this.sendNextWeekSchedule(chatId, entity, chatType);
+                        await this.sendNextWeekSchedule(chatId, entity, chatType, messageId);
                     }
                 }
                 
@@ -762,13 +790,8 @@ export class TelegramHandlers {
         if (dates) {
             const { startDate, endDate } = dates;
             
-            // Корректируем время для московского часового пояса (+3 часа)
-            const moscowOffset = 3 * 60 * 60 * 1000; // 3 часа в миллисекундах
-            const startDateMoscow = new Date(startDate.getTime() + moscowOffset);
-            const endDateMoscow = new Date(endDate.getTime() + moscowOffset);
-            
-            const startStr = startDateMoscow.toLocaleDateString('ru-RU');
-            const endStr = endDateMoscow.toLocaleDateString('ru-RU');
+            const startStr = startDate.toLocaleDateString('ru-RU');
+            const endStr = endDate.toLocaleDateString('ru-RU');
             return `Период: с ${startStr} по ${endStr}`;
         }
         
@@ -948,6 +971,41 @@ export class TelegramHandlers {
         } catch (error) {
             console.error('Error editing message:', error);
             return null;
+        }
+    }
+
+    async editOrSendMessage(chatId, messageId, text, replyMarkup = null) {
+        if (messageId) {
+            const edited = await this.editMessageText(chatId, messageId, text, replyMarkup);
+            if (edited && edited.ok) {
+                return edited;
+            }
+        }
+        return this.sendMessage(chatId, text, replyMarkup);
+    }
+
+    async deleteMessage(chatId, messageId) {
+        const url = `https://api.telegram.org/bot${this.botToken}/deleteMessage`;
+        
+        try {
+            const response = await fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    chat_id: chatId,
+                    message_id: messageId
+                })
+            });
+            
+            if (!response.ok) {
+                console.error('Telegram deleteMessage error:', await response.text());
+                return false;
+            }
+            
+            return true;
+        } catch (error) {
+            console.error('Error deleting message:', error);
+            return false;
         }
     }
 

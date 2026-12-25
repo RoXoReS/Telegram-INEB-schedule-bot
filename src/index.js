@@ -155,12 +155,8 @@ async function handleTelegramUpdate(request, env, ctx) {
                 await adminPanel.handleAdminFileUpload(chatId, userId, fileId, fileName, ctx);
                 return new Response('OK', { status: 200 });
             } else {
-                // Не админ пытается загрузить файл
+                // Не админ пытается загрузить файл — игнорируем
                 console.log(`⛔ Non-admin attempted to upload file: ${userId}`);
-                await handlers.sendMessage(chatId, 
-                    '❌ Только администратор может загружать файлы расписания.\n' +
-                    'Если вы хотите получить расписание, используйте кнопки меню.'
-                );
                 return new Response('OK', { status: 200 });
             }
         }
