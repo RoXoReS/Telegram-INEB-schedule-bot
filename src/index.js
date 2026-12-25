@@ -352,6 +352,9 @@ async function handleAnnouncementContinuation(request, env, ctx) {
         if (!/^[A-Za-z0-9_-]{1,64}$/.test(jobId) || !/^[A-Za-z0-9_-]{16,128}$/.test(secret)) {
             return new Response('Forbidden', { status: 403 });
         }
+        const expectedOffset = Number.isInteger(body?.expectedOffset) && body.expectedOffset >= 0
+            ? body.expectedOffset
+            : undefined;
 
         const adminPanel = new AdminPanel(
             env,
@@ -362,7 +365,8 @@ async function handleAnnouncementContinuation(request, env, ctx) {
 
         const result = await adminPanel.continueAnnouncementJob(jobId, secret, {
             ctx,
-            origin: new URL(request.url).origin
+            origin: new URL(request.url).origin,
+            expectedOffset
         });
 
         if (result?.status === 404) {
@@ -638,15 +642,19 @@ async function resumeStaleAnnouncementJobs(env, ctx) {
 
 async function handleScheduled(event, env, ctx) {
     console.log('⏰ Scheduled check triggered');
-    
+
+    // Ежеминутный cron занимается только досылкой очереди объявлений,
+    // чтобы не запускать проверку расписаний каждую минуту.
+    if (event?.cron === '* * * * *') {
+        ctx.waitUntil(resumeStaleAnnouncementJobs(env, ctx));
+        return;
+    }
+
     // Проверяем обновления каждые 10 минут
     ctx.waitUntil(checkForUpdates(env));
     
     // Удаляем файлы расписаний старше 14 дней
     ctx.waitUntil(cleanupOldSchedules(env));
-
-    // Подхватываем зависшие рассылки объявлений, если цепочка self-fetch прервалась
-    ctx.waitUntil(resumeStaleAnnouncementJobs(env, ctx));
     
     // Сбрасываем rate limit каждые 5 минут
     if (rateLimiter) {

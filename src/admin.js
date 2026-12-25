@@ -13,11 +13,11 @@ const ANNOUNCEMENT_BATCH_SIZE = 10;
 const ANNOUNCEMENT_BATCH_DELAY_MS = 1000;
 // Cloudflare Workers Free: не более 50 subrequests (fetch) на один запуск.
 // Отправляем не больше 15 получателей за инвокацию, чтобы уложиться с запасом
-// даже с учётом статус-сообщений, self-fetch и fallback текста.
+// даже с учётом статус-сообщений и продолжения очереди.
 const ANNOUNCEMENT_CHUNK_SIZE = 15;
 const ANNOUNCEMENT_JOB_PREFIX = 'announcement_job_';
 const ANNOUNCEMENT_JOB_TTL_SECONDS = 24 * 60 * 60; // сутки на досылку очереди
-const ANNOUNCEMENT_STALE_JOB_MS = 2 * 60 * 1000; // зависшую очередь подхватывает cron
+const ANNOUNCEMENT_STALE_JOB_MS = 90 * 1000; // зависшую очередь подхватывает ежеминутный cron
 const ANNOUNCEMENT_CONTINUE_PATH = '/internal/announcement-continue';
 const ANNOUNCEMENT_MAX_LENGTH = 4096;
 const ANNOUNCEMENT_PREVIEW_MAX_LENGTH = 1500;
@@ -848,7 +848,11 @@ export class AdminPanel {
         }
 
         const url = `${String(origin).replace(/\/+$/, '')}${ANNOUNCEMENT_CONTINUE_PATH}`;
-        const body = JSON.stringify({ jobId: job.jobId, secret: job.secret });
+        const body = JSON.stringify({
+            jobId: job.jobId,
+            secret: job.secret,
+            expectedOffset: Number.isInteger(Number(job.offset)) ? Number(job.offset) : 0
+        });
 
         try {
             const response = await fetch(url, {
@@ -976,13 +980,23 @@ export class AdminPanel {
             return { ok: true, status: 200, job };
         }
 
+        const expectedOffset = Number.isInteger(options.expectedOffset) && options.expectedOffset >= 0
+            ? options.expectedOffset
+            : null;
+        if (expectedOffset !== null && (Number(job.offset) || 0) !== expectedOffset) {
+            // Защита от повторной отправки куска при устаревшем чтении KV.
+            console.warn(`⚠️ Skipping announcement job ${jobId}: offset ${job.offset} != expected ${expectedOffset}`);
+            return { ok: true, status: 200, job, skipped: true };
+        }
+
         const updated = await this.runAnnouncementJobChunk(job, options);
         return { ok: true, status: 200, job: updated };
     }
 
     /**
-     * Резервное продолжение зависших очередей из cron, если self-fetch прервался.
-     * Не запускает рассылку заново: продолжает только активные задачи старше 2 минут.
+     * Резервное продолжение зависшей очереди из ежеминутного cron.
+     * Обрабатывает один кусок напрямую в этой инвокации, не полагаясь на self-fetch.
+     * Не запускает рассылку заново: продолжает только активные задачи старше 90 секунд.
      */
     async resumeStaleAnnouncementJobs(ctx = null) {
         let keys = [];
@@ -998,25 +1012,20 @@ export class AdminPanel {
         let resumed = 0;
 
         for (const key of keys) {
-            if (resumed >= 3) break;
+            if (resumed >= 1) break;
             if (!key?.name) continue;
             try {
                 const raw = await this.adminStorage.get(key.name);
                 if (!raw) continue;
                 const job = JSON.parse(raw);
                 if (!job || typeof job !== 'object' || job.status !== 'active') continue;
-                if (!job.jobId || !job.secret || !job.origin) continue;
+                if (!job.jobId || !job.secret || !Array.isArray(job.recipients)) continue;
 
                 const updatedAtMs = Date.parse(job.updatedAt || job.createdAt || '') || 0;
                 if (now - updatedAtMs < ANNOUNCEMENT_STALE_JOB_MS) continue;
 
                 console.log(`♻️ Resuming stale announcement job ${job.jobId}`);
-                const continuation = this.triggerAnnouncementJobContinuation(job, {});
-                if (ctx && typeof ctx.waitUntil === 'function') {
-                    ctx.waitUntil(continuation);
-                } else {
-                    await continuation;
-                }
+                await this.runAnnouncementJobChunk(job, { ctx, origin: job.origin });
                 resumed++;
             } catch (error) {
                 console.error('Error resuming stale announcement job:', error);
@@ -1487,6 +1496,7 @@ export class AdminPanel {
 
             // Первый кусок отправляем в этой же инвокации, остальные — через self-fetch
             // отдельными инвокациями, чтобы не упереться в лимит 50 subrequests.
+            // Если self-fetch не сработал, ежеминутный cron подхватит зависшую очередь.
             await this.runAnnouncementJobChunk(job, { ctx, origin });
         } catch (error) {
             console.error('Error starting announcement broadcast job:', error);

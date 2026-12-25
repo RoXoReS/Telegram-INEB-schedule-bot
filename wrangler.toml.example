@@ -1,6 +1,6 @@
 name = "schedule-bot"
 compatibility_date = "2026-03-24"
-compatibility_flags = ["nodejs_compat"]
+compatibility_flags = ["nodejs_compat", "global_fetch_strictly_public"]
 main = "src/index.js"
 
 # Browser Run binding для экспериментальных скриншотов расписания (Quick Actions)
@@ -46,6 +46,6 @@ id = "REPLACE_ME"
 binding = "SCREENSHOT_CACHE"
 id = "REPLACE_ME"
 
-# Cron триггер для проверки обновлений каждые 10 минут
+# Cron триггеры: проверка обновлений каждые 10 минут + ежеминутная досылка очереди объявлений
 [triggers]
-crons = ["*/10 * * * *"]
+crons = ["*/10 * * * *", "* * * * *"]
