@@ -678,7 +678,7 @@ export class TelegramHandlers {
                         buffer: image.buffer,
                         contentType: image.contentType || (extension === 'jpg' ? 'image/jpeg' : 'image/png'),
                         fileName: `schedule_${week}_part${partNumber}.${extension}`,
-                        caption: `${caption}${groupCaption}`
+                        caption: partNumber === 1 ? `${caption}${groupCaption}` : ''
                     };
                 });
                 const success = await this.sendPhotoAlbum(chatId, photos);
