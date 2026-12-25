@@ -11,6 +11,14 @@ const ANNOUNCEMENT_WAIT_PREFIX = 'announce_wait_';
 const ANNOUNCEMENT_WAIT_TTL_SECONDS = 10 * 60; // 10 минут на отправку сообщения
 const ANNOUNCEMENT_BATCH_SIZE = 10;
 const ANNOUNCEMENT_BATCH_DELAY_MS = 1000;
+// Cloudflare Workers Free: не более 50 subrequests (fetch) на один запуск.
+// Отправляем не больше 15 получателей за инвокацию, чтобы уложиться с запасом
+// даже с учётом статус-сообщений, self-fetch и fallback текста.
+const ANNOUNCEMENT_CHUNK_SIZE = 15;
+const ANNOUNCEMENT_JOB_PREFIX = 'announcement_job_';
+const ANNOUNCEMENT_JOB_TTL_SECONDS = 24 * 60 * 60; // сутки на досылку очереди
+const ANNOUNCEMENT_STALE_JOB_MS = 2 * 60 * 1000; // зависшую очередь подхватывает cron
+const ANNOUNCEMENT_CONTINUE_PATH = '/internal/announcement-continue';
 const ANNOUNCEMENT_MAX_LENGTH = 4096;
 const ANNOUNCEMENT_PREVIEW_MAX_LENGTH = 1500;
 const ANNOUNCEMENT_CALLBACK_PREFIX = 'admin_announce_';
@@ -26,6 +34,29 @@ function generateAnnouncementToken() {
         // Используем fallback ниже
     }
     return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`.slice(0, 12);
+}
+
+function generateAnnouncementSecret() {
+    try {
+        if (globalThis.crypto?.randomUUID) {
+            return globalThis.crypto.randomUUID().replace(/-/g, '');
+        }
+    } catch (error) {
+        // Используем fallback ниже
+    }
+    return `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`
+        .replace(/[^a-zA-Z0-9]/g, '')
+        .slice(0, 32);
+}
+
+function safeCompareStrings(a, b) {
+    if (typeof a !== 'string' || typeof b !== 'string') return false;
+    if (a.length !== b.length) return false;
+    let diff = 0;
+    for (let i = 0; i < a.length; i++) {
+        diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+    }
+    return diff === 0;
 }
 
 function truncateAnnouncementPreview(text, maxLength = ANNOUNCEMENT_PREVIEW_MAX_LENGTH) {
@@ -594,7 +625,7 @@ export class AdminPanel {
         }
     }
 
-    async deliverAnnouncementToRecipients(recipients, sendToRecipient) {
+    async deliverAnnouncementChunk(recipients, sendToRecipient) {
         let sentCount = 0;
         const failed = [];
 
@@ -618,7 +649,16 @@ export class AdminPanel {
             }
         }
 
-        return { sentCount, total: recipients.length, failed };
+        return { sentCount, failed };
+    }
+
+    async deliverAnnouncementToRecipients(recipients, sendToRecipient) {
+        const result = await this.deliverAnnouncementChunk(recipients, sendToRecipient);
+        return {
+            sentCount: result.sentCount,
+            total: recipients.length,
+            failed: result.failed
+        };
     }
 
     async resolveAnnouncementRecipients(options = {}) {
@@ -714,6 +754,276 @@ export class AdminPanel {
             return await this.broadcastAnnouncementCopy(pending.sourceChatId, pending.sourceMessageId, options);
         }
         return await this.broadcastAnnouncement(pending.text, options);
+    }
+
+    getAnnouncementJobKey(token) {
+        return `${ANNOUNCEMENT_JOB_PREFIX}${token}`;
+    }
+
+    async saveAnnouncementJob(job) {
+        await this.adminStorage.put(
+            this.getAnnouncementJobKey(job.jobId),
+            JSON.stringify(job),
+            { expirationTtl: ANNOUNCEMENT_JOB_TTL_SECONDS }
+        );
+    }
+
+    async getAnnouncementJob(jobId) {
+        if (!jobId) return null;
+        try {
+            const raw = await this.adminStorage.get(this.getAnnouncementJobKey(jobId));
+            if (!raw) return null;
+            const job = JSON.parse(raw);
+            if (!job || typeof job !== 'object' || !Array.isArray(job.recipients)) return null;
+            return job;
+        } catch (error) {
+            console.error('Error loading announcement job:', error);
+            return null;
+        }
+    }
+
+    async deleteAnnouncementJob(jobId) {
+        if (!jobId) return;
+        try {
+            await this.adminStorage.delete(this.getAnnouncementJobKey(jobId));
+        } catch (error) {
+            console.error('Error deleting announcement job:', error);
+        }
+    }
+
+    async createAnnouncementJob({ token, pending, recipients, adminChatId, statusChatId, statusMessageId, origin }) {
+        const now = new Date().toISOString();
+        const isText = pending.type === 'text';
+        const job = {
+            jobId: token,
+            secret: generateAnnouncementSecret(),
+            status: 'active',
+            type: isText ? 'text' : 'copy',
+            ...(isText
+                ? { text: pending.text }
+                : { sourceChatId: pending.sourceChatId, sourceMessageId: pending.sourceMessageId }),
+            recipients,
+            total: recipients.length,
+            offset: 0,
+            sentCount: 0,
+            failed: [],
+            adminChatId,
+            statusChatId: statusChatId ?? adminChatId,
+            statusMessageId: statusMessageId ?? null,
+            origin: origin || null,
+            createdAt: now,
+            updatedAt: now
+        };
+        await this.saveAnnouncementJob(job);
+        return job;
+    }
+
+    formatAnnouncementProgress(job) {
+        const total = Array.isArray(job.recipients) ? job.recipients.length : (job.total || 0);
+        const processed = Math.min(Number(job.offset) || 0, total);
+        const failedCount = Array.isArray(job.failed) ? job.failed.length : 0;
+        return `<b>📢 Рассылка объявления</b>\n\n` +
+            `🔄 Отправлено: <b>${job.sentCount || 0}/${total}</b>\n` +
+            `❌ Ошибок: <b>${failedCount}</b>\n` +
+            `⏳ Осталось: <b>${Math.max(0, total - processed)}</b>`;
+    }
+
+    async updateAnnouncementJobMessage(job, text, replyMarkup = null) {
+        if (job.statusMessageId === undefined || job.statusMessageId === null) return false;
+        const statusChatId = job.statusChatId ?? job.adminChatId;
+        if (statusChatId === undefined || statusChatId === null) return false;
+        const response = await this.editMessageText(statusChatId, job.statusMessageId, text, replyMarkup);
+        return !!(response && response.ok !== false);
+    }
+
+    /**
+     * Запускает следующий шаг очереди через отдельную инвокацию Worker.
+     * Это нужно из-за лимита Cloudflare Workers Free: 50 subrequests на вызов.
+     */
+    async triggerAnnouncementJobContinuation(job, options = {}) {
+        const origin = options.origin || job.origin;
+        if (!origin) {
+            console.error('❌ Cannot trigger announcement continuation: missing origin for job', job.jobId);
+            return false;
+        }
+
+        const url = `${String(origin).replace(/\/+$/, '')}${ANNOUNCEMENT_CONTINUE_PATH}`;
+        const body = JSON.stringify({ jobId: job.jobId, secret: job.secret });
+
+        try {
+            const response = await fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body
+            });
+            const ok = !response || response.ok !== false;
+            if (!ok) {
+                console.error(`❌ Announcement continuation request failed: ${response?.status ?? 'unknown'}`);
+            }
+            try {
+                await response?.text?.();
+            } catch (readError) {
+                // Тело ответа не важно
+            }
+            return ok;
+        } catch (error) {
+            console.error('❌ Error triggering announcement continuation:', error);
+            return false;
+        }
+    }
+
+    /**
+     * Обрабатывает один ограниченный кусок очереди рассылки объявления.
+     * Состояние очереди хранится в ADMIN_STORAGE, чтобы переживать инвокации.
+     */
+    async runAnnouncementJobChunk(job, options = {}) {
+        if (!job || job.status !== 'active') return job;
+
+        const recipients = Array.isArray(job.recipients) ? job.recipients : [];
+        const total = recipients.length;
+        const start = Math.max(0, Number.isFinite(Number(job.offset)) ? Number(job.offset) : 0);
+        const end = Math.min(start + ANNOUNCEMENT_CHUNK_SIZE, total);
+        const chunk = recipients.slice(start, end);
+
+        const sendToRecipient = job.type === 'copy'
+            ? (recipient) => this.sendAnnouncementCopy(recipient.chatId, job.sourceChatId, job.sourceMessageId)
+            : (recipient) => this.sendAnnouncementMessage(recipient.chatId, job.text);
+
+        let chunkResult = { sentCount: 0, failed: [] };
+        if (chunk.length > 0) {
+            chunkResult = await this.deliverAnnouncementChunk(chunk, sendToRecipient);
+        }
+
+        job.offset = end;
+        job.sentCount = (Number(job.sentCount) || 0) + chunkResult.sentCount;
+        job.failed = Array.isArray(job.failed) ? job.failed.concat(chunkResult.failed) : chunkResult.failed;
+        job.updatedAt = new Date().toISOString();
+
+        const finished = job.offset >= total;
+        const ctx = options.ctx || null;
+
+        if (!finished) {
+            try {
+                await this.saveAnnouncementJob(job);
+            } catch (error) {
+                console.error('Error saving announcement job progress:', error);
+                try {
+                    await this.saveAnnouncementJob(job);
+                } catch (retryError) {
+                    console.error('Error saving announcement job progress after retry:', retryError);
+                    return job;
+                }
+            }
+
+            await this.updateAnnouncementJobMessage(job, this.formatAnnouncementProgress(job), null);
+
+            const continuation = this.triggerAnnouncementJobContinuation(job, {
+                origin: options.origin || job.origin
+            });
+            if (ctx && typeof ctx.waitUntil === 'function') {
+                ctx.waitUntil(continuation);
+            } else {
+                await continuation;
+            }
+            return job;
+        }
+
+        job.status = 'completed';
+        job.completedAt = job.updatedAt;
+
+        try {
+            await this.saveAnnouncementJob(job);
+        } catch (error) {
+            console.error('Error saving completed announcement job:', error);
+        }
+
+        const result = { sentCount: job.sentCount || 0, total, failed: job.failed || [] };
+        console.log(`📨 Announcement job ${job.jobId} completed: ${result.sentCount}/${result.total}`);
+        if (result.failed.length > 0) {
+            console.error(`❌ Failed to send announcement to ${result.failed.length} recipients: ${result.failed.join(', ')}`);
+        }
+
+        const finalText = this.formatAnnouncementResult(result, '✅ Рассылка объявления завершена');
+        const finalShortText = `<b>✅ Рассылка объявления завершена</b>\n\n` +
+            `📤 Отправлено: <b>${result.sentCount}/${result.total}</b>\n` +
+            `❌ Не доставлено: <b>${result.failed.length}</b>`;
+        await this.updateAnnouncementJobMessage(job, finalShortText, { inline_keyboard: [] });
+
+        let reportSent = false;
+        if (job.adminChatId !== undefined && job.adminChatId !== null) {
+            const reportResponse = await this.sendMessage(job.adminChatId, finalText);
+            reportSent = !!(reportResponse && reportResponse.ok !== false);
+        }
+        if (!reportSent) {
+            // Если отдельное сообщение-отчёт не ушло, показываем итог хотя бы в статус-сообщении
+            await this.updateAnnouncementJobMessage(job, finalText, { inline_keyboard: [] });
+        }
+
+        await this.deletePendingAnnouncement(job.jobId);
+        await this.deleteAnnouncementJob(job.jobId);
+        return job;
+    }
+
+    async continueAnnouncementJob(jobId, secret, options = {}) {
+        const job = await this.getAnnouncementJob(jobId);
+        if (!job) {
+            return { ok: false, status: 404, error: 'not_found' };
+        }
+        if (!safeCompareStrings(String(job.secret || ''), String(secret || ''))) {
+            return { ok: false, status: 403, error: 'forbidden' };
+        }
+        if (job.status !== 'active') {
+            return { ok: true, status: 200, job };
+        }
+
+        const updated = await this.runAnnouncementJobChunk(job, options);
+        return { ok: true, status: 200, job: updated };
+    }
+
+    /**
+     * Резервное продолжение зависших очередей из cron, если self-fetch прервался.
+     * Не запускает рассылку заново: продолжает только активные задачи старше 2 минут.
+     */
+    async resumeStaleAnnouncementJobs(ctx = null) {
+        let keys = [];
+        try {
+            const listed = await this.adminStorage.list({ prefix: ANNOUNCEMENT_JOB_PREFIX });
+            keys = Array.isArray(listed?.keys) ? listed.keys : [];
+        } catch (error) {
+            console.error('Error listing announcement jobs:', error);
+            return 0;
+        }
+
+        const now = Date.now();
+        let resumed = 0;
+
+        for (const key of keys) {
+            if (resumed >= 3) break;
+            if (!key?.name) continue;
+            try {
+                const raw = await this.adminStorage.get(key.name);
+                if (!raw) continue;
+                const job = JSON.parse(raw);
+                if (!job || typeof job !== 'object' || job.status !== 'active') continue;
+                if (!job.jobId || !job.secret || !job.origin) continue;
+
+                const updatedAtMs = Date.parse(job.updatedAt || job.createdAt || '') || 0;
+                if (now - updatedAtMs < ANNOUNCEMENT_STALE_JOB_MS) continue;
+
+                console.log(`♻️ Resuming stale announcement job ${job.jobId}`);
+                const continuation = this.triggerAnnouncementJobContinuation(job, {});
+                if (ctx && typeof ctx.waitUntil === 'function') {
+                    ctx.waitUntil(continuation);
+                } else {
+                    await continuation;
+                }
+                resumed++;
+            } catch (error) {
+                console.error('Error resuming stale announcement job:', error);
+            }
+        }
+
+        return resumed;
     }
 
     buildAnnouncementKeyboard(token) {
@@ -1066,7 +1376,7 @@ export class AdminPanel {
         await this.sendMessage(chatId, this.formatAnnouncementResult(result, '🧪 Тестовая рассылка объявления'));
     }
 
-    async handleAnnouncementCallback(chatId, messageId, data, userId, ctx = null) {
+    async handleAnnouncementCallback(chatId, messageId, data, userId, ctx = null, requestOrigin = null) {
         if (!await this.isAdmin(userId)) {
             await this.sendMessage(chatId, '❌ У вас нет прав администратора.');
             return false;
@@ -1080,6 +1390,16 @@ export class AdminPanel {
             const token = data.startsWith('admin_announce_cancel_')
                 ? data.slice('admin_announce_cancel_'.length)
                 : '';
+            if (token) {
+                const activeJob = await this.getAnnouncementJob(token);
+                if (activeJob && activeJob.status === 'active') {
+                    await this.editMessageText(chatId, messageId,
+                        '⏳ Рассылка объявления уже выполняется, отменить её нельзя. Дождитесь завершения.',
+                        { inline_keyboard: [] }
+                    );
+                    return true;
+                }
+            }
             await this.deletePendingAnnouncement(token);
             await this.editMessageText(chatId, messageId, '❌ Рассылка объявления отменена.', { inline_keyboard: [] });
             return true;
@@ -1127,14 +1447,54 @@ export class AdminPanel {
             return true;
         }
 
-        await this.editMessageText(chatId, messageId,
-            '🔄 Отправляю объявление получателям с автообновлениями...',
-            { inline_keyboard: [] }
-        );
-        await this.deletePendingAnnouncement(token);
+        try {
+            const existingJob = await this.getAnnouncementJob(token);
+            if (existingJob && existingJob.status === 'active') {
+                await this.editMessageText(chatId, messageId,
+                    '⏳ Рассылка этого объявления уже выполняется. Дождитесь завершения.',
+                    { inline_keyboard: [] }
+                );
+                return true;
+            }
 
-        const result = await this.broadcastPendingAnnouncement(pending);
-        await this.sendMessage(chatId, this.formatAnnouncementResult(result, '✅ Рассылка объявления завершена'));
+            const recipients = await this.resolveAnnouncementRecipients();
+            if (recipients.length === 0) {
+                await this.editMessageText(chatId, messageId,
+                    '📭 Нет получателей с включёнными автообновлениями.',
+                    { inline_keyboard: [] }
+                );
+                await this.deletePendingAnnouncement(token);
+                return true;
+            }
+
+            const origin = requestOrigin || this.env.WORKER_URL || null;
+
+            await this.editMessageText(chatId, messageId,
+                `🔄 Отправляю объявление получателям с автообновлениями...\n\n` +
+                `📤 Отправлено: <b>0/${recipients.length}</b>`,
+                { inline_keyboard: [] }
+            );
+
+            const job = await this.createAnnouncementJob({
+                token,
+                pending,
+                recipients,
+                adminChatId: chatId,
+                statusChatId: chatId,
+                statusMessageId: messageId,
+                origin
+            });
+
+            // Первый кусок отправляем в этой же инвокации, остальные — через self-fetch
+            // отдельными инвокациями, чтобы не упереться в лимит 50 subrequests.
+            await this.runAnnouncementJobChunk(job, { ctx, origin });
+        } catch (error) {
+            console.error('Error starting announcement broadcast job:', error);
+            await this.editMessageText(chatId, messageId,
+                `❌ Ошибка запуска рассылки объявления: ${escapeHtml(error?.message || String(error))}`,
+                { inline_keyboard: [] }
+            );
+        }
         return true;
     }
 

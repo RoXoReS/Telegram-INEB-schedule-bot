@@ -50,6 +50,10 @@ async function handleRequest(request, env, ctx) {
         return await handleTelegramUpdate(request, env, ctx);
     }
 
+    if (request.method === 'POST' && path === '/internal/announcement-continue') {
+        return await handleAnnouncementContinuation(request, env, ctx);
+    }
+
     if (path === '/status') {
         return new Response('🤖 Бот расписания работает с PDF конвертацией!', {
             headers: { 'Content-Type': 'text/plain' }
@@ -233,7 +237,14 @@ async function handleTelegramUpdate(request, env, ctx) {
                 
                 if (await adminPanel.isAdmin(userId)) {
                     if (data.startsWith('admin_announce_')) {
-                        await adminPanel.handleAnnouncementCallback(chatId, messageId, data, userId, ctx);
+                        await adminPanel.handleAnnouncementCallback(
+                            chatId,
+                            messageId,
+                            data,
+                            userId,
+                            ctx,
+                            new URL(request.url).origin
+                        );
                     } else {
                         await adminPanel.handleBroadcastCallback(chatId, messageId, data, userId, ctx);
                     }
@@ -319,6 +330,50 @@ async function handleTelegramUpdate(request, env, ctx) {
         return new Response('OK', { status: 200 });
     } catch (error) {
         console.error('💥 Error handling Telegram update:', error);
+        return new Response('Error', { status: 500 });
+    }
+}
+
+/**
+ * Внутренний эндпоинт для продолжения рассылки объявлений по частям.
+ * Авторизация — случайный секрет конкретной задачи из ADMIN_STORAGE.
+ */
+async function handleAnnouncementContinuation(request, env, ctx) {
+    try {
+        let body;
+        try {
+            body = await request.json();
+        } catch (error) {
+            return new Response('Bad Request', { status: 400 });
+        }
+
+        const jobId = typeof body?.jobId === 'string' ? body.jobId : '';
+        const secret = typeof body?.secret === 'string' ? body.secret : '';
+        if (!/^[A-Za-z0-9_-]{1,64}$/.test(jobId) || !/^[A-Za-z0-9_-]{16,128}$/.test(secret)) {
+            return new Response('Forbidden', { status: 403 });
+        }
+
+        const adminPanel = new AdminPanel(
+            env,
+            new UserStorage(env),
+            new GroupStorage(env),
+            new ScheduleStorage(env)
+        );
+
+        const result = await adminPanel.continueAnnouncementJob(jobId, secret, {
+            ctx,
+            origin: new URL(request.url).origin
+        });
+
+        if (result?.status === 404) {
+            return new Response('Not Found', { status: 404 });
+        }
+        if (result?.status === 403) {
+            return new Response('Forbidden', { status: 403 });
+        }
+        return new Response('OK', { status: 200 });
+    } catch (error) {
+        console.error('💥 Error handling announcement continuation:', error);
         return new Response('Error', { status: 500 });
     }
 }
@@ -567,6 +622,20 @@ async function cleanupOldSchedules(env) {
     }
 }
 
+async function resumeStaleAnnouncementJobs(env, ctx) {
+    try {
+        const adminPanel = new AdminPanel(
+            env,
+            new UserStorage(env),
+            new GroupStorage(env),
+            new ScheduleStorage(env)
+        );
+        await adminPanel.resumeStaleAnnouncementJobs(ctx);
+    } catch (error) {
+        console.error('Error resuming stale announcement jobs:', error);
+    }
+}
+
 async function handleScheduled(event, env, ctx) {
     console.log('⏰ Scheduled check triggered');
     
@@ -575,6 +644,9 @@ async function handleScheduled(event, env, ctx) {
     
     // Удаляем файлы расписаний старше 14 дней
     ctx.waitUntil(cleanupOldSchedules(env));
+
+    // Подхватываем зависшие рассылки объявлений, если цепочка self-fetch прервалась
+    ctx.waitUntil(resumeStaleAnnouncementJobs(env, ctx));
     
     // Сбрасываем rate limit каждые 5 минут
     if (rateLimiter) {
@@ -590,8 +662,9 @@ async function handleScheduled(event, env, ctx) {
 
 export default {
     async fetch(request, env, ctx) {
-        // При первом запросе запускаем стартовые задачи
-        if (!globalThis._startupComplete) {
+        const path = new URL(request.url).pathname;
+        // При первом запросе запускаем стартовые задачи (кроме внутренних continuation-запросов)
+        if (!path.startsWith('/internal/') && !globalThis._startupComplete) {
             ctx.waitUntil(startupTasks(env));
             globalThis._startupComplete = true;
         }
