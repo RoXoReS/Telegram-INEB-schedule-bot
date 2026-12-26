@@ -1,4 +1,4 @@
-import { parseEducationType, getWeekStart, getWeekEnd, escapeHtml } from './utils.js';
+import { parseEducationType, getWeekStart, getWeekEnd, isSunday, escapeHtml } from './utils.js';
 import { fetchScheduleGroups, fetchScheduleScreenshots, getScheduleCacheVersion } from './screenshot.js';
 import { sendTelegramPhotoAlbum } from './telegram-media.js';
 import {
@@ -478,7 +478,7 @@ export class TelegramHandlers {
                 if (text.startsWith('/')) {
                     await this.sendMessage(chatId, 
                         '🤖 Доступные команды в группе:\n\n' +
-                        '• "расписание" - расписание на текущую неделю\n' +
+                        '• "расписание" - расписание на текущую неделю (в воскресенье — выбор недели)\n' +
                         '• "расписание некст" - расписание на следующую неделю\n' +
                         '• "/setup" - настройки бота\n' +
                         '• "/help" - помощь'
@@ -512,7 +512,27 @@ export class TelegramHandlers {
                 return;
             }
 
-            const weekOffset = text.includes('некст') || text.includes('след') || text.includes('next') ? 1 : 0;
+            const wantsNext = text.includes('некст') || text.includes('след') || text.includes('next');
+            const wantsCurrent = text.includes('текущ');
+
+            // В воскресенье по общей команде "расписание" уточняем неделю кнопками,
+            // потому что текущая неделя уже заканчивается и легко перепутать.
+            if (isSunday() && !wantsNext && !wantsCurrent) {
+                await this.sendMessage(
+                    chatId,
+                    '📅 <b>Какое расписание отправить?</b>\n\n' +
+                    'Сегодня воскресенье — выберите неделю:',
+                    {
+                        inline_keyboard: [
+                            [{ text: '📅 Расписание на текущую неделю', callback_data: 'group_sched_current' }],
+                            [{ text: '📅 Расписание на следующую неделю', callback_data: 'group_sched_next' }]
+                        ]
+                    }
+                );
+                return;
+            }
+
+            const weekOffset = wantsNext ? 1 : 0;
             await this.sendGroupSchedule(chatId, groupSettings, weekOffset);
             
         } catch (error) {
@@ -594,11 +614,13 @@ export class TelegramHandlers {
         }
     }
 
-    async sendGroupSchedule(chatId, groupSettings, weekOffset) {
-        let statusMessageId = null;
+    async sendGroupSchedule(chatId, groupSettings, weekOffset, existingStatusMessageId = null) {
+        let statusMessageId = existingStatusMessageId;
         try {
-            const statusMessage = await this.sendMessage(chatId, '📅 Ищу расписание...');
-            statusMessageId = statusMessage?.result?.message_id ?? null;
+            if (!statusMessageId) {
+                const statusMessage = await this.sendMessage(chatId, '📅 Ищу расписание...');
+                statusMessageId = statusMessage?.result?.message_id ?? null;
+            }
             
             const schedules = await this.scheduleStorage.getAllSchedules();
             const educationType = groupSettings.education_type || 'СПО';
@@ -1050,12 +1072,35 @@ export class TelegramHandlers {
                     await this.editMessageText(chatId, messageId, 
                         '✅ <b>Настройка группы завершена!</b>\n\n' +
                         'Теперь вы можете использовать команды:\n' +
-                        '• "расписание" - расписание на текущую неделю\n' +
+                        '• "расписание" - расписание на текущую неделю (в воскресенье — выбор недели)\n' +
                         '• "расписание некст" - расписание на следующую неделю\n\n' +
                         '• "/setup" - перенастройка бота.'
                     );
                 }
                 
+            } else if (data === 'group_sched_current' || data === 'group_sched_next') {
+                await this.answerCallbackQuery(callbackQueryId);
+                const weekOffset = data === 'group_sched_next' ? 1 : 0;
+                const groupSettings = await this.groupStorage.getGroup(chatId);
+                if (!groupSettings) {
+                    await this.editMessageText(
+                        chatId,
+                        messageId,
+                        '❌ Бот не настроен для этой группы. Используйте /setup для настройки.',
+                        { inline_keyboard: [] }
+                    );
+                    return;
+                }
+
+                const statusEdit = await this.editMessageText(
+                    chatId,
+                    messageId,
+                    '📅 Ищу расписание...',
+                    { inline_keyboard: [] }
+                );
+                const statusMessageId = statusEdit && statusEdit.ok ? messageId : null;
+                await this.sendGroupSchedule(chatId, groupSettings, weekOffset, statusMessageId);
+
             } else if (data.startsWith(SCHEDULE_PHOTO_CALLBACK_PREFIX)) {
                 await this.handleSchedulePhotoCallback(chatId, data, callbackQueryId);
 
@@ -1284,7 +1329,11 @@ export class TelegramHandlers {
             }
             
             const dates = this.extractDatesFromFileName(schedule.fileName);
-            if (!dates) return false;
+            if (!dates) {
+                // Файлы без дат в имени определяем по ключевым словам ("текущ"/"следующ")
+                const type = this.getScheduleType(schedule.fileName);
+                return type === 'current' || type === 'both';
+            }
             
             const { startDate, endDate } = dates;
             const overlaps = startDate <= currentWeekEnd && endDate >= currentWeekStart;
@@ -1325,7 +1374,11 @@ export class TelegramHandlers {
             }
             
             const dates = this.extractDatesFromFileName(schedule.fileName);
-            if (!dates) return false;
+            if (!dates) {
+                // Файлы без дат в имени определяем по ключевым словам ("текущ"/"следующ")
+                const type = this.getScheduleType(schedule.fileName);
+                return type === 'next' || type === 'both';
+            }
             
             const { startDate, endDate } = dates;
             const overlaps = startDate <= nextWeekEnd && endDate >= nextWeekStart;

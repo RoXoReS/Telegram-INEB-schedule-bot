@@ -94,3 +94,8 @@ export function isWeekendOrFriday() {
     const dayOfWeek = moscowTime.getDay();
     return dayOfWeek === 0 || dayOfWeek === 5 || dayOfWeek === 6; // вс, пт, сб
 }
+
+export function isSunday() {
+    const moscowTime = getMoscowTime();
+    return moscowTime.getDay() === 0;
+}

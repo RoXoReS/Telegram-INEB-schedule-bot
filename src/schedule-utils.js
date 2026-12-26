@@ -4,7 +4,7 @@ import {
     getWeekStart, 
     getWeekEnd,
     isWorkingDay,
-    isWeekendOrFriday 
+    isSunday
 } from './utils.js';
 
 export { getWeekStart, getWeekEnd };
@@ -73,11 +73,11 @@ export function getScheduleType(fileName) {
 export function shouldDownloadFile(fileName, hasNextWeekSchedule) {
     const scheduleType = getScheduleType(fileName);
     
-    // Если это выходные или пятница
-    // и уже есть расписание на следующую неделю
-    // и текущий файл - на текущую неделю, то не скачиваем
-    if (isWeekendOrFriday() && hasNextWeekSchedule && scheduleType === 'current') {
-        console.log(`Пропускаем файл текущей недели (${fileName}) в выходной при наличии расписания на следующую неделю`);
+    // Только в воскресенье, если уже есть расписание на следующую неделю,
+    // не скачиваем текущую неделю (она уже заканчивается).
+    // В субботу (и пятницу) текущее расписание ещё нужно.
+    if (isSunday() && hasNextWeekSchedule && scheduleType === 'current') {
+        console.log(`Пропускаем файл текущей недели (${fileName}) в воскресенье при наличии расписания на следующую неделю`);
         return false;
     }
     
