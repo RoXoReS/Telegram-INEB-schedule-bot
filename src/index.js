@@ -686,6 +686,23 @@ async function resumeStaleAnnouncementJobs(env, ctx) {
     }
 }
 
+function getScheduledUtcDate(event) {
+    const scheduledTime = Number(event?.scheduledTime);
+    if (!Number.isFinite(scheduledTime)) return null;
+    const date = new Date(scheduledTime);
+    return Number.isNaN(date.getTime()) ? null : date;
+}
+
+function isHourlyMaintenanceRun(event) {
+    const date = getScheduledUtcDate(event);
+    return !!date && date.getUTCMinutes() === 0;
+}
+
+function isDailyMaintenanceRun(event) {
+    const date = getScheduledUtcDate(event);
+    return !!date && date.getUTCHours() === 0 && date.getUTCMinutes() === 0;
+}
+
 async function handleScheduled(event, env, ctx) {
     console.log('⏰ Scheduled check triggered');
 
@@ -704,8 +721,11 @@ async function handleScheduled(event, env, ctx) {
     // Проверяем обновления каждые 10 минут
     ctx.waitUntil(checkForUpdates(env));
     
-    // Удаляем файлы расписаний старше 14 дней
-    ctx.waitUntil(cleanupOldSchedules(env));
+    // Удаляем файлы расписаний старше 14 дней раз в сутки (00:00 UTC),
+    // чтобы не расходовать KV list-лимит на каждом 10-минутном запуске.
+    if (isDailyMaintenanceRun(event)) {
+        ctx.waitUntil(cleanupOldSchedules(env));
+    }
     
     // Сбрасываем rate limit каждые 5 минут
     if (rateLimiter) {
@@ -713,8 +733,8 @@ async function handleScheduled(event, env, ctx) {
         console.log(`🔄 Rate limit reset via cron. Cleared ${resetResult.counters} counters and ${resetResult.warned} warned users.`);
     }
     
-    // Запускаем стартовые задачи каждые 30 минут
-    if (Math.random() < 0.33) { // Примерно раз в 90 минут
+    // Стартовые задачи запускаем раз в час (в начале часа), а не каждые 10 минут.
+    if (isHourlyMaintenanceRun(event)) {
         ctx.waitUntil(startupTasks(env));
     }
 }

@@ -2,10 +2,12 @@ import { broadcastNewSchedule } from './broadcast.js';
 import { UserStorage, GroupStorage, ScheduleStorage } from './storage.js';
 import { PDFConverter } from './pdf-converter.js';
 import { escapeHtml } from './utils.js';
+import { addActiveJobId, readActiveJobIds, removeActiveJobId } from './active-job-index.js';
 
 export const TEST_NOTIFICATION_CHAT_IDS = [-5066835521, -5505299289, 1390260381];
 
 const ANNOUNCEMENT_TOKEN_PREFIX = 'announcement_';
+const ANNOUNCEMENT_ACTIVE_INDEX_KEY = 'announcement_jobs_active';
 const ANNOUNCEMENT_TTL_SECONDS = 60 * 60; // 1 час на подтверждение
 const ANNOUNCEMENT_WAIT_PREFIX = 'announce_wait_';
 const ANNOUNCEMENT_WAIT_TTL_SECONDS = 10 * 60; // 10 минут на отправку сообщения
@@ -789,6 +791,7 @@ export class AdminPanel {
         } catch (error) {
             console.error('Error deleting announcement job:', error);
         }
+        await removeActiveJobId(this.adminStorage, ANNOUNCEMENT_ACTIVE_INDEX_KEY, jobId);
     }
 
     async createAnnouncementJob({ token, pending, recipients, adminChatId, statusChatId, statusMessageId, origin }) {
@@ -815,6 +818,7 @@ export class AdminPanel {
             updatedAt: now
         };
         await this.saveAnnouncementJob(job);
+        await addActiveJobId(this.adminStorage, ANNOUNCEMENT_ACTIVE_INDEX_KEY, job.jobId);
         return job;
     }
 
@@ -997,29 +1001,39 @@ export class AdminPanel {
      * Резервное продолжение зависшей очереди из ежеминутного cron.
      * Обрабатывает один кусок напрямую в этой инвокации, не полагаясь на self-fetch.
      * Не запускает рассылку заново: продолжает только активные задачи старше 90 секунд.
+     * Использует индекс активных задач через get(), чтобы не тратить KV list-лимит.
      */
     async resumeStaleAnnouncementJobs(ctx = null) {
-        let keys = [];
-        try {
-            const listed = await this.adminStorage.list({ prefix: ANNOUNCEMENT_JOB_PREFIX });
-            keys = Array.isArray(listed?.keys) ? listed.keys : [];
-        } catch (error) {
-            console.error('Error listing announcement jobs:', error);
-            return 0;
-        }
+        const jobIds = await readActiveJobIds(this.adminStorage, ANNOUNCEMENT_ACTIVE_INDEX_KEY);
+        if (jobIds.length === 0) return 0;
 
         const now = Date.now();
         let resumed = 0;
 
-        for (const key of keys) {
+        for (const jobId of jobIds) {
             if (resumed >= 1) break;
-            if (!key?.name) continue;
+            if (!jobId) continue;
             try {
-                const raw = await this.adminStorage.get(key.name);
-                if (!raw) continue;
-                const job = JSON.parse(raw);
-                if (!job || typeof job !== 'object' || job.status !== 'active') continue;
-                if (!job.jobId || !job.secret || !Array.isArray(job.recipients)) continue;
+                const raw = await this.adminStorage.get(this.getAnnouncementJobKey(jobId));
+                if (!raw) {
+                    await removeActiveJobId(this.adminStorage, ANNOUNCEMENT_ACTIVE_INDEX_KEY, jobId);
+                    continue;
+                }
+                let job;
+                try {
+                    job = JSON.parse(raw);
+                } catch (parseError) {
+                    await removeActiveJobId(this.adminStorage, ANNOUNCEMENT_ACTIVE_INDEX_KEY, jobId);
+                    continue;
+                }
+                if (!job || typeof job !== 'object' || job.status !== 'active') {
+                    await removeActiveJobId(this.adminStorage, ANNOUNCEMENT_ACTIVE_INDEX_KEY, jobId);
+                    continue;
+                }
+                if (!job.jobId || !job.secret || !Array.isArray(job.recipients)) {
+                    await removeActiveJobId(this.adminStorage, ANNOUNCEMENT_ACTIVE_INDEX_KEY, jobId);
+                    continue;
+                }
 
                 const updatedAtMs = Date.parse(job.updatedAt || job.createdAt || '') || 0;
                 if (now - updatedAtMs < ANNOUNCEMENT_STALE_JOB_MS) continue;

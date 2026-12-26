@@ -1,6 +1,7 @@
 import { UserStorage, GroupStorage, ScheduleStorage } from './storage.js';
 import { getScheduleType, shouldNotifyForFile } from './schedule-utils.js';
 import { parseEducationType } from './utils.js';
+import { addActiveJobId, readActiveJobIds, removeActiveJobId } from './active-job-index.js';
 import {
     createSchedulePhotoCallbackData,
     buildSchedulePhotoReplyMarkup
@@ -11,6 +12,7 @@ const MAX_SEND_ATTEMPTS = 4;
 const BROADCAST_BATCH_SIZE = 10;
 const BROADCAST_BATCH_DELAY_MS = 1000;
 const SCHEDULE_BROADCAST_JOB_PREFIX = 'schedule_broadcast_job_';
+const SCHEDULE_BROADCAST_ACTIVE_INDEX_KEY = 'schedule_broadcast_jobs_active';
 const SCHEDULE_BROADCAST_JOB_TTL_SECONDS = 24 * 60 * 60; // сутки на досылку очереди
 const SCHEDULE_BROADCAST_CHUNK_SIZE = 12; // 12 файлов + служебные fetch на инвокацию
 const SCHEDULE_BROADCAST_STALE_JOB_MS = 90 * 1000;
@@ -84,6 +86,7 @@ async function deleteScheduleBroadcastJob(env, jobId) {
     } catch (error) {
         console.error('Error deleting schedule broadcast job:', error);
     }
+    await removeActiveJobId(env.ADMIN_STORAGE, SCHEDULE_BROADCAST_ACTIVE_INDEX_KEY, jobId);
 }
 
 // Создаем упрощенный Telegram отправитель
@@ -447,27 +450,37 @@ export async function continueScheduleBroadcastJob(env, jobId, secret, options =
 /**
  * Резервное продолжение зависшей очереди уведомлений о расписании из ежеминутного cron.
  * Обрабатывает один кусок напрямую, не полагаясь на self-fetch.
+ * Использует индекс активных задач через get(), чтобы не тратить KV list-лимит.
  */
 export async function resumeStaleScheduleBroadcastJobs(env, ctx = null) {
     if (!env?.ADMIN_STORAGE) return 0;
-    let keys = [];
-    try {
-        const listed = await env.ADMIN_STORAGE.list({ prefix: SCHEDULE_BROADCAST_JOB_PREFIX });
-        keys = Array.isArray(listed?.keys) ? listed.keys : [];
-    } catch (error) {
-        console.error('Error listing schedule broadcast jobs:', error);
-        return 0;
-    }
+    const jobIds = await readActiveJobIds(env.ADMIN_STORAGE, SCHEDULE_BROADCAST_ACTIVE_INDEX_KEY);
+    if (jobIds.length === 0) return 0;
 
     const now = Date.now();
-    for (const key of keys) {
-        if (!key?.name) continue;
+    for (const jobId of jobIds) {
+        if (!jobId) continue;
         try {
-            const raw = await env.ADMIN_STORAGE.get(key.name);
-            if (!raw) continue;
-            const job = JSON.parse(raw);
-            if (!job || typeof job !== 'object' || job.status !== 'active') continue;
-            if (!job.jobId || !job.secret || !Array.isArray(job.recipients)) continue;
+            const raw = await env.ADMIN_STORAGE.get(getScheduleBroadcastJobKey(jobId));
+            if (!raw) {
+                await removeActiveJobId(env.ADMIN_STORAGE, SCHEDULE_BROADCAST_ACTIVE_INDEX_KEY, jobId);
+                continue;
+            }
+            let job;
+            try {
+                job = JSON.parse(raw);
+            } catch (parseError) {
+                await removeActiveJobId(env.ADMIN_STORAGE, SCHEDULE_BROADCAST_ACTIVE_INDEX_KEY, jobId);
+                continue;
+            }
+            if (!job || typeof job !== 'object' || job.status !== 'active') {
+                await removeActiveJobId(env.ADMIN_STORAGE, SCHEDULE_BROADCAST_ACTIVE_INDEX_KEY, jobId);
+                continue;
+            }
+            if (!job.jobId || !job.secret || !Array.isArray(job.recipients)) {
+                await removeActiveJobId(env.ADMIN_STORAGE, SCHEDULE_BROADCAST_ACTIVE_INDEX_KEY, jobId);
+                continue;
+            }
 
             const updatedAtMs = Date.parse(job.updatedAt || job.createdAt || '') || 0;
             if (now - updatedAtMs < SCHEDULE_BROADCAST_STALE_JOB_MS) continue;
@@ -742,6 +755,7 @@ export async function broadcastNewSchedule(env, file, isUpdate = false, options 
             updatedAt: now
         };
         await saveScheduleBroadcastJob(env, job);
+        await addActiveJobId(env.ADMIN_STORAGE, SCHEDULE_BROADCAST_ACTIVE_INDEX_KEY, job.jobId);
 
         // Запускаем первый кусок в отдельной инвокации: создающий вызов может
         // быть cron-проверкой ВК с уже израсходованными fetch-subrequests.
